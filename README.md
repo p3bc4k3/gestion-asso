@@ -1,0 +1,87 @@
+# Gestion d'association
+
+Adhérents, familles, tarifs, licences, certificats et réinscriptions, depuis un téléphone ou un ordinateur.
+Une installation par association : chacune garde ses données chez elle.
+
+> **Version 0.1, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
+
+## Essayer avec des données fictives
+
+Il faut [Docker](https://docs.docker.com/engine/install/).
+
+**Windows** : installer Docker Desktop, puis double-cliquer sur `Essayer.cmd`.
+
+**Linux** :
+
+```bash
+cp .env.example .env
+sed -i "s/^MOT_DE_PASSE_BASE=.*/MOT_DE_PASSE_BASE=$(openssl rand -hex 24)/; s/^ESSAI_LOCAL=.*/ESSAI_LOCAL=1/" .env
+docker compose up -d --build base
+docker compose run --rm app gestion-asso demo
+docker compose up -d
+```
+
+Ouvrir http://localhost:8080 et se connecter avec `demo@exemple.fr` / `demonstration-locale`.
+La première construction prend plusieurs minutes.
+
+Pour tout effacer après l'essai : `docker compose down -v` (supprime la base).
+
+## Installer pour une association
+
+1. Créer `.env` comme ci-dessus, avec `ESSAI_LOCAL=0`.
+2. Lancer `docker compose up -d --build`.
+3. Mettre un proxy HTTPS (Caddy, Nginx Proxy Manager, tunnel Cloudflare…) devant `127.0.0.1:8080`. Il doit transmettre l'en-tête `Host` d'origine. Sans HTTPS, la connexion ne fonctionne pas : c'est voulu.
+4. Lire le code d'installation : `docker compose logs app`.
+5. Ouvrir le site et suivre la page d'installation.
+
+La base de données n'est jamais accessible de l'extérieur.
+
+## Rôles
+
+| Rôle | Peut faire |
+|---|---|
+| Administrateur | Tout, dont les comptes, les tarifs et le journal |
+| Trésorier | Comme Saisie pour l'instant ; les règlements arriveront ensuite |
+| Saisie | Adhérents, licences et certificats |
+| Lecture | Consulter |
+| Professeur | Réservé aux présences, à venir |
+
+Les informations de santé sont réservées aux administrateurs et aux comptes « Saisie » autorisés ; chaque consultation est notée au journal.
+
+## Sauvegarder et restaurer
+
+Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont gardées. **Elles sont sur la même machine et ne sont pas chiffrées** : copiez-les ailleurs, sur un support chiffré.
+
+```bash
+docker compose logs sauvegarde                             # vérifier que la copie du jour est faite
+outils/restaurer.sh sauvegardes/gestion-AAAA-MM-JJ-HHMMSS.dump
+```
+
+## Mettre à jour
+
+```bash
+docker compose exec sauvegarde bash /sauvegarder.sh une-fois
+git pull && docker compose up -d --build
+```
+
+La structure de la base se met à jour au démarrage.
+
+## Mot de passe oublié
+
+Un administrateur crée un nouveau lien depuis Comptes. S'il n'y en a plus aucun qui puisse se connecter :
+
+```bash
+docker compose exec app gestion-asso acces adresse@exemple.fr
+```
+
+## Développer
+
+Rust 1.85 ou plus récent et PostgreSQL 16. Le compte de `DATABASE_URL` doit pouvoir créer des bases et des rôles (tests).
+
+```bash
+export DATABASE_URL=postgres://dev:dev@localhost/dev ESSAI_LOCAL=1
+cargo test
+cargo run -- demo && cargo run
+```
+
+Fourni sans garantie ni assistance.

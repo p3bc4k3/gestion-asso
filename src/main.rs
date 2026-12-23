@@ -1,0 +1,40 @@
+use anyhow::Context;
+use gestion_asso::{Etat, application, demo, ouvrir_base, pages::{installation, utilisateurs}};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()))
+        .init();
+    let url = std::env::var("DATABASE_URL").context("DATABASE_URL n'est pas définie (voir .env.example)")?;
+    let db = ouvrir_base(&url).await.context("connexion à la base impossible")?;
+    match std::env::args().nth(1).as_deref() {
+        Some("demo") => {
+            demo::remplir(&db).await?;
+            println!("Données fictives prêtes. Compte : {} / {}", demo::EMAIL, demo::MOT_DE_PASSE);
+            return Ok(());
+        }
+        Some("acces") => {
+            let email = std::env::args().nth(2).context("indiquez l'adresse e-mail du compte")?;
+            let jeton = utilisateurs::lien_de_secours(&db, &email).await?;
+            println!("À ouvrir à la suite de l'adresse de votre site (valable 7 jours, une seule fois) :\n\n  /invitation/{jeton}\n");
+            return Ok(());
+        }
+        Some(a) => anyhow::bail!("commande inconnue : {a}"),
+        None => {}
+    }
+    if let Some(code) = installation::preparer(&db).await? {
+        println!("\n  Première installation. Code à saisir sur la page d'installation :\n\n      {code}\n");
+    }
+    let cookie_sur = std::env::var("ESSAI_LOCAL").as_deref() != Ok("1");
+    let adresse = std::env::var("ADRESSE").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let ecoute = tokio::net::TcpListener::bind(&adresse).await?;
+    tracing::info!("à l'écoute sur http://{adresse}");
+    axum::serve(ecoute, application(Etat { db, cookie_sur })).with_graceful_shutdown(arret()).await?;
+    Ok(())
+}
+
+async fn arret() {
+    let mut fin = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = fin.recv() => {} }
+}

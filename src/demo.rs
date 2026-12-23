@@ -1,0 +1,66 @@
+//! Données fictives pour essayer le logiciel. Refuse de toucher à une base déjà utilisée.
+use chrono::{Days, NaiveDate};
+use sqlx::PgPool;
+
+use crate::auth::hacher;
+use crate::metier::lignes_cotisation;
+use crate::pages::adherents::Contexte;
+use crate::pages::installation::creer_association;
+
+pub const EMAIL: &str = "demo@exemple.fr";
+pub const MOT_DE_PASSE: &str = "demonstration-locale";
+
+struct F(&'static str, [&'static str; 7], &'static [(&'static str, &'static str, &'static str, &'static str, usize, bool, bool)]);
+// Famille : nom, [responsable, tél. 1, tél. 2, e-mail, adresse, code postal, ville], membres (prénom, naissance, sexe, grade, lieu, licence, document)
+const FAMILLES: &[F] = &[
+    F("Dupont", ["Marie Dupont", "06 39 98 10 01", "06 39 98 10 02", "dupont@exemple.fr", "12 rue des Lilas", "99100", "Villefictive"], &[("Léa", "2015-03-12", "F", "Orange", 0, true, true), ("Hugo", "2021-07-02", "M", "Blanche", 0, false, false)]),
+    F("Moreau", ["Julien Moreau", "06 39 98 10 03", "", "moreau@exemple.fr", "4 place du Marché", "99200", "Bourg-Exemple"], &[("Inès", "2013-11-20", "F", "Verte", 0, true, true)]),
+    F("Benali", ["", "06 39 98 10 04", "", "benali@exemple.fr", "8 avenue de la Gare", "99100", "Villefictive"], &[("Karim", "1988-05-09", "M", "Noire", 0, true, true)]),
+    F("Petit", ["Sophie Petit", "06 39 98 10 05", "06 39 98 10 06", "petit@exemple.fr", "27 chemin des Vignes", "99300", "Les Essais"], &[("Chloé", "2018-01-28", "F", "Jaune", 1, false, false), ("Noé", "2016-09-15", "M", "Orange", 1, false, true)]),
+    F("L'Hermitte", ["", "06 39 98 10 07", "", "lhermitte@exemple.fr", "3 rue Neuve", "99100", "Villefictive"], &[("Élodie", "1995-12-04", "F", "Marron", 0, true, true)]),
+    F("Leroy", ["Marc Leroy", "06 39 98 10 08", "", "leroy@exemple.fr", "15 rue du Stade", "99200", "Bourg-Exemple"], &[("Tom", "2010-04-18", "M", "Bleue", 0, false, true)]),
+    F("Roux", ["Paul Roux", "06 39 98 10 11", "", "roux@exemple.fr", "6 rue du Port", "99100", "Villefictive"], &[("Lina", "2016-08-19", "F", "Orange", 0, false, true), ("Adam", "2018-10-05", "M", "Jaune", 0, false, true)]),
+    F("Faure", ["Luc Faure", "06 39 98 10 13", "", "faure@exemple.fr", "5 place de la Mairie", "99200", "Bourg-Exemple"], &[("Milo", "2017-06-22", "M", "Orange", 2, true, true), ("Anna", "2021-03-30", "F", "Blanche", 0, true, true)]),
+];
+const ANCIENS: &[F] = &[
+    F("Fournier", ["Claire Fournier", "06 39 98 10 21", "", "fournier@exemple.fr", "9 rue des Oliviers", "99100", "Villefictive"], &[("Jade", "2014-06-11", "F", "Verte", 0, true, true)]),
+    F("Rossi", ["", "06 39 98 10 23", "", "rossi@exemple.fr", "2 impasse du Moulin", "99200", "Bourg-Exemple"], &[("Nadia", "1990-10-30", "F", "Marron", 2, true, true)]),
+];
+
+pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
+    let occupe: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reglages) OR EXISTS (SELECT 1 FROM utilisateur)").fetch_one(db).await?;
+    anyhow::ensure!(!occupe, "cette base est déjà utilisée : la démonstration ne s'installe que dans une base vide");
+    let mdp = hacher(MOT_DE_PASSE.into()).await?;
+    let mut tx = db.begin().await?;
+    let lieux: Vec<String> = ["Dojo Centre", "Dojo Nord", "Dojo Sud"].map(String::from).into();
+    let saison = creer_association(&mut tx, "Judo Club Exemple", true, &lieux, 21500).await?;
+    sqlx::query("UPDATE saison SET reduit=-3500, fratrie=-1500, pass=-5000 WHERE id=$1").bind(saison).execute(&mut *tx).await?;
+    let passee: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base) SELECT (annee-1) || '-' || annee, annee-1, base FROM saison WHERE id=$1 RETURNING id").bind(saison).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO utilisateur (nom, email, mot_de_passe, role, sante) VALUES ('Camille Démo',$1,$2,'admin',true)").bind(EMAIL).bind(mdp).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let c = Contexte::charger(db).await?;
+    let mut tx = db.begin().await?;
+    for (s, l) in [(saison, FAMILLES), (passee, ANCIENS)] {
+        let le = chrono::Local::now().date_naive() - Days::new(if s == saison { 60 } else { 425 });
+        for F(nom, f, membres) in l {
+            let fam: i64 = sqlx::query_scalar("INSERT INTO famille (responsable, tel1, tel2, email, adresse, code_postal, ville) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+                .bind(f[0]).bind(f[1]).bind(f[2]).bind(f[3]).bind(f[4]).bind(f[5]).bind(f[6]).fetch_one(&mut *tx).await?;
+            for (i, (prenom, ne, sexe, grade, lieu, lic, doc)) in membres.iter().enumerate() {
+                let ne: NaiveDate = ne.parse()?;
+                let p: i64 = sqlx::query_scalar("INSERT INTO personne (famille_id, nom, prenom, naissance, sexe, grade) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")
+                    .bind(fam).bind(nom).bind(prenom).bind(ne).bind(sexe).bind(grade).fetch_one(&mut *tx).await?;
+                let a: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, licence, licence_le, doc_type, doc_le) VALUES ($1,$2,$3,$4,true,true,$5,$6,$7,$8) RETURNING id")
+                    .bind(p).bind(s).bind(c.lieux[*lieu].0).bind(i > 0)
+                    .bind(lic.then_some("FFJDA")).bind(lic.then_some(le)).bind(doc.then_some("Certificat")).bind(doc.then_some(le))
+                    .fetch_one(&mut *tx).await?;
+                for (t, m) in lignes_cotisation(&c.tarif, &c.situation(ne, grade, i > 0, false)) {
+                    sqlx::query("INSERT INTO adhesion_ligne (adhesion_id, libelle, centimes) VALUES ($1,$2,$3)").bind(a).bind(t).bind(m).execute(&mut *tx).await?;
+                }
+            }
+        }
+    }
+    sqlx::query("INSERT INTO sante (personne_id, texte) SELECT id, 'Allergie aux arachides (exemple)' FROM personne WHERE prenom = 'Chloé'").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}

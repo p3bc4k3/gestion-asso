@@ -1,0 +1,33 @@
+[package]
+name = "gestion-asso"
+version = "0.1.0"
+edition = "2024"
+description = "Gestion d'association : adhérents, licences, réinscriptions"
+publish = false
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+axum-extra = { version = "0.10", features = ["form", "query"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+maud = { version = "0.27", features = ["axum"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_html_form = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "json", "migrate", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0
+[profile.release]
+lto = "thin"
+strip = true

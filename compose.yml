@@ -1,0 +1,47 @@
+name: gestion-asso
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://gestion:${MOT_DE_PASSE_BASE:?à définir dans .env}@base/gestion
+      ESSAI_LOCAL: ${ESSAI_LOCAL:-0}
+    # Visible seulement depuis cette machine : le proxy HTTPS fait le lien avec l'extérieur.
+    ports: ["127.0.0.1:${PORT:-8080}:8080"]
+    depends_on:
+      base: { condition: service_healthy }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  base:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gestion
+      POSTGRES_PASSWORD: ${MOT_DE_PASSE_BASE:?à définir dans .env}
+      POSTGRES_DB: gestion
+    volumes: ["donnees:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gestion", "-d", "gestion", "-h", "127.0.0.1"]
+      interval: 5s
+      retries: 20
+
+  # Une copie par jour dans ./sauvegardes, les 30 dernières sont gardées.
+  sauvegarde:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      PGHOST: base
+      PGUSER: gestion
+      PGDATABASE: gestion
+      PGPASSWORD: ${MOT_DE_PASSE_BASE:?à définir dans .env}
+      TZ: Europe/Paris
+    volumes: ["./sauvegardes:/sauvegardes", "./outils/sauvegarder.sh:/sauvegarder.sh:ro"]
+    entrypoint: ["bash", "/sauvegarder.sh"]
+    depends_on:
+      base: { condition: service_healthy }
+
+volumes:
+  donnees:

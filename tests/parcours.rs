@@ -1,0 +1,365 @@
+//! Parcours complets, contre une vraie base PostgreSQL créée pour chaque test.
+//! Les requêtes passent par le compte restreint, comme en production.
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use gestion_asso::droits::{Action, ROUTES, Role, Utilisateur};
+use gestion_asso::{Etat, application, auth, demo, pages::{installation, utilisateurs}};
+use http_body_util::BodyExt;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tower::ServiceExt;
+
+async fn restreint(o: PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(6)
+        .after_connect(|c, _| Box::pin(async move { sqlx::query("SET ROLE gestion_asso_app").execute(c).await.map(|_| ()) }))
+        .connect_with(o)
+        .await
+        .unwrap()
+}
+struct Reponse {
+    code: StatusCode,
+    vers: String,
+    cookie: Option<String>,
+    corps: String,
+}
+#[derive(Clone)]
+struct Nav {
+    app: Router,
+    db: PgPool,
+    cookie: String,
+}
+impl Nav {
+    fn new(db: &PgPool) -> Nav {
+        Nav { app: application(Etat { db: db.clone(), cookie_sur: true }), db: db.clone(), cookie: String::new() }
+    }
+    async fn comme(&self, id: i64) -> Nav {
+        let j = auth::ouvrir(&self.db, id).await.unwrap();
+        Nav { cookie: format!("__Host-session={j}"), ..self.clone() }
+    }
+    async fn envoyer(&self, r: axum::http::request::Builder, corps: String) -> Reponse {
+        let r = self.app.clone().oneshot(r.header("host", "club.test").header("cookie", &self.cookie).body(Body::from(corps)).unwrap()).await.unwrap();
+        let t = |n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
+        let vers = t("location").or(t("hx-redirect")).unwrap_or_default();
+        let cookie = t("set-cookie").map(|c| c.split(';').next().unwrap().to_string());
+        let code = r.status();
+        let corps = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        Reponse { code, vers, cookie, corps }
+    }
+    async fn get(&self, u: &str) -> Reponse {
+        self.envoyer(Request::get(u), String::new()).await
+    }
+    async fn post(&self, u: &str, champs: &[(&str, &str)]) -> Reponse {
+        let r = Request::post(u).header("origin", "https://club.test").header("content-type", "application/x-www-form-urlencoded");
+        self.envoyer(r, serde_html_form::to_string(champs).unwrap()).await
+    }
+}
+async fn compte(db: &PgPool, role: Role, sante: bool) -> i64 {
+    sqlx::query_scalar("INSERT INTO utilisateur (nom, email, role, sante) VALUES ($1, $1 || '-' || gen_random_uuid() || '@x.fr', $2, $3) RETURNING id")
+        .bind(role.code()).bind(role).bind(sante).fetch_one(db).await.unwrap()
+}
+/// Base de démonstration et navigateur connecté en administrateur.
+async fn pret(o: PgConnectOptions) -> Nav {
+    let db = restreint(o).await;
+    demo::remplir(&db).await.unwrap();
+    let id = sqlx::query_scalar("SELECT id FROM utilisateur").fetch_one(&db).await.unwrap();
+    Nav::new(&db).comme(id).await
+}
+async fn nombre(db: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(db).await.unwrap()
+}
+async fn personne(db: &PgPool, prenom: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM personne WHERE prenom = $1").bind(prenom).fetch_one(db).await.unwrap()
+}
+async fn du(db: &PgPool, prenom: &str) -> i64 {
+    sqlx::query_scalar("SELECT sum(centimes)::bigint FROM adhesion_ligne l JOIN adhesion a ON a.id = l.adhesion_id JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $1").bind(prenom).fetch_one(db).await.unwrap()
+}
+fn fiche<'a>(prenom: &'a str, famille: &'a str, email: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![("famille", famille), ("prenom", prenom), ("nom", "Martin"), ("naissance", "2014-05-06"), ("lieu", "1"), ("responsable", "Anne Martin"), ("tel1", "06 39 98 20 00"), ("email", email), ("reglement", "1")]
+}
+fn avec<'a>(v: &[(&'a str, &'a str)], k: &'a str, x: &'a str) -> Vec<(&'a str, &'a str)> {
+    v.iter().copied().filter(|p| p.0 != k).chain([(k, x)]).collect()
+}
+
+#[sqlx::test]
+async fn chaque_route_respecte_les_droits(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    for (methode, chemin, action) in ROUTES {
+        let url = chemin.replace("{id}", "999999").replace("{genre}", "licences").replace("{jeton}", "x").replace("{fichier}", "app.css");
+        let demander = async |n: Nav| if *methode == "GET" { n.get(&url).await } else { n.post(&url, &[]).await };
+        let anonyme = demander(Nav { cookie: String::new(), ..n.clone() }).await;
+        if *action == Action::Public {
+            assert_ne!(anonyme.code, StatusCode::FORBIDDEN, "{methode} {chemin}");
+            continue;
+        }
+        assert_eq!((anonyme.code, anonyme.vers.as_str()), (StatusCode::SEE_OTHER, "/connexion"), "{methode} {chemin}");
+        for role in Role::TOUS {
+            for sante in [false, true] {
+                let id = compte(&n.db, role, sante).await;
+                let permis = Utilisateur { id, nom: String::new(), email: String::new(), role, sante }.peut(*action);
+                let r = demander(n.comme(id).await).await;
+                assert_eq!(r.code != StatusCode::FORBIDDEN, permis, "{methode} {chemin} {role:?} santé={sante} : {}", r.code);
+                assert_ne!(r.code, StatusCode::INTERNAL_SERVER_ERROR, "{methode} {chemin}");
+            }
+        }
+    }
+    assert_eq!(n.get("/inconnu").await.code, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn formulaire_venu_d_ailleurs_refuse(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    for (cle, v) in [("origin", "https://pirate.test"), ("origin", "null"), ("x-rien", "1"), ("sec-fetch-site", "cross-site"), ("sec-fetch-site", "same-site")] {
+        let r = n.envoyer(Request::post("/reglages/lieu").header(cle, v).header("content-type", "application/x-www-form-urlencoded"), "nom=Pirate".into()).await;
+        assert_eq!(r.code, StatusCode::FORBIDDEN, "{cle}={v}");
+    }
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM lieu WHERE nom = 'Pirate'").await, 0);
+}
+
+#[sqlx::test]
+async fn installation_une_seule_fois(_: PgPoolOptions, o: PgConnectOptions) {
+    let db = restreint(o).await;
+    let n = Nav::new(&db);
+    assert_eq!(n.get("/").await.vers, "/installation");
+    let code = installation::preparer(&db).await.unwrap().unwrap();
+    let base = vec![("code", code.as_str()), ("association", "Club <b>Test</b>"), ("modele", "judo"), ("lieux", "Salle A, Salle B"), ("cotisation", "215,50"), ("nom", "Ana"), ("email", " Ana@Test.FR "), ("mdp", "un-long-mot-de-passe"), ("mdp2", "un-long-mot-de-passe")];
+    for (k, v) in [("code", "faux"), ("mdp", "court"), ("mdp2", "autre-mot-de-passe"), ("email", "ana"), ("cotisation", "-3"), ("lieux", " , ")] {
+        assert_eq!(n.post("/installation", &avec(&base, k, v)).await.code, StatusCode::UNPROCESSABLE_ENTITY, "{k}={v}");
+    }
+    assert_eq!(nombre(&db, "SELECT count(*) FROM utilisateur").await, 0);
+    let r = n.post("/installation", &base).await;
+    assert_eq!(r.vers, "/");
+    let n2 = Nav { cookie: r.cookie.unwrap(), ..n.clone() };
+    let page = n2.get("/adherents").await;
+    assert!(page.corps.contains("Club &lt;b&gt;Test") && !page.corps.contains("Club <b>"));
+    assert_eq!(n.post("/installation", &base).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(installation::preparer(&db).await.unwrap().is_none());
+    assert_eq!(n.post("/connexion", &[("email", "ANA@test.fr"), ("mdp", "un-long-mot-de-passe")]).await.vers, "/");
+}
+
+#[sqlx::test]
+async fn connexion_et_essais_limites(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let entrer = async |mdp: &str| n.post("/connexion", &[("email", demo::EMAIL), ("mdp", mdp)]).await;
+    let r = entrer(demo::MOT_DE_PASSE).await;
+    let moi = Nav { cookie: r.cookie.unwrap(), ..n.clone() };
+    assert_eq!(moi.get("/").await.code, StatusCode::OK);
+    moi.post("/deconnexion", &[]).await;
+    assert_eq!(moi.get("/").await.vers, "/connexion", "une session fermée ne sert plus");
+    for _ in 0..8 {
+        assert!(entrer("faux").await.corps.contains("incorrect"));
+    }
+    assert!(entrer(demo::MOT_DE_PASSE).await.corps.contains("Trop d'essais"));
+    let inconnu = n.post("/connexion", &[("email", "personne@x.fr"), ("mdp", "faux")]).await;
+    assert!(inconnu.corps.contains("incorrect"), "même réponse pour un compte inconnu");
+}
+
+#[sqlx::test]
+async fn invitation_puis_desactivation(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let r = n.post("/utilisateurs/nouveau", &[("nom", "Sacha"), ("email", "sacha@x.fr"), ("role", "saisie")]).await;
+    let lien = r.corps.split("/invitation/").nth(1).unwrap()[..64].to_string();
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM invitation").await, 1);
+    let url = format!("/invitation/{lien}");
+    let anonyme = Nav { cookie: String::new(), ..n.clone() };
+    assert!(anonyme.get(&url).await.corps.contains("Sacha"));
+    let mdp = [("mdp", "encore-un-mot-de-passe"), ("mdp2", "encore-un-mot-de-passe")];
+    let r = anonyme.post(&url, &mdp).await;
+    let sacha = Nav { cookie: r.cookie.unwrap(), ..n.clone() };
+    assert_eq!(sacha.get("/adherents").await.code, StatusCode::OK);
+    assert_eq!(anonyme.post(&url, &mdp).await.code, StatusCode::GONE, "le lien ne sert qu'une fois");
+    let id: i64 = sqlx::query_scalar("SELECT id FROM utilisateur WHERE nom = 'Sacha'").fetch_one(&n.db).await.unwrap();
+    n.post(&format!("/utilisateurs/{id}"), &[("nom", "Sacha"), ("email", "sacha@x.fr"), ("role", "saisie")]).await;
+    assert_eq!(sacha.get("/adherents").await.vers, "/connexion", "accès coupé tout de suite");
+}
+
+#[sqlx::test]
+async fn il_reste_toujours_un_administrateur(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM utilisateur").fetch_one(&n.db).await.unwrap();
+    let url = format!("/utilisateurs/{id}");
+    for f in [vec![("nom", "C"), ("email", "c@x.fr"), ("role", "saisie"), ("actif", "1")], vec![("nom", "C"), ("email", "c@x.fr"), ("role", "admin")]] {
+        assert!(n.post(&url, &f).await.corps.contains("dernier administrateur"));
+    }
+    // Deux administrateurs se retirent en même temps : un seul y parvient.
+    let autre = compte(&n.db, Role::Admin, false).await;
+    let (a, b) = (n.clone(), n.comme(autre).await);
+    let (u1, u2) = (url.clone(), format!("/utilisateurs/{autre}"));
+    let f1 = [("nom", "A"), ("email", "a@x.fr"), ("role", "lecture"), ("actif", "1")];
+    let f2 = [("nom", "B"), ("email", "b@x.fr"), ("role", "lecture"), ("actif", "1")];
+    tokio::join!(a.post(&u1, &f1), b.post(&u2, &f2));
+    assert!(nombre(&n.db, "SELECT count(*) FROM utilisateur WHERE role = 'admin' AND actif").await >= 1);
+}
+
+#[sqlx::test]
+async fn le_journal_ne_se_modifie_pas(o: PgPoolOptions, c: PgConnectOptions) {
+    let n = pret(c.clone()).await;
+    n.post("/reglages/lieu", &[("nom", "Annexe")]).await;
+    let avant = nombre(&n.db, "SELECT count(*) FROM journal").await;
+    assert!(avant > 0);
+    let proprio = o.connect_with(c).await.unwrap();
+    for sql in ["DELETE FROM journal", "UPDATE journal SET action = 'x'", "TRUNCATE journal"] {
+        assert!(sqlx::query(sql).execute(&n.db).await.is_err(), "application : {sql}");
+        assert!(sqlx::query(sql).execute(&proprio).await.is_err(), "propriétaire : {sql}");
+    }
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal").await, avant);
+}
+
+#[sqlx::test]
+async fn inscription_famille_et_doublons(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let f = fiche("Zoé", "", "martin@x.fr");
+    let r = n.post("/adherents/nouveau", &f).await;
+    assert!(r.vers.ends_with("?m=cree"), "{}", r.corps);
+    assert_eq!(du(&n.db, "Zoé").await, 21500);
+    assert!(n.post("/adherents/nouveau", &avec(&f, "prenom", "ZOE")).await.corps.contains("existe déjà"));
+    assert!(n.post("/adherents/nouveau", &avec(&f, "prenom", "Max")).await.corps.contains("utilise déjà cet e-mail"));
+    for (k, v) in [("naissance", "2999-01-01"), ("naissance", "31/02/2014"), ("lieu", "99"), ("email", "x"), ("tel1", ""), ("prenom", "  "), ("grade", "Rose")] {
+        assert_eq!(n.post("/adherents/nouveau", &avec(&fiche("Max", "", "m@x.fr"), k, v)).await.code, StatusCode::UNPROCESSABLE_ENTITY, "{k}={v}");
+    }
+    // Texte hostile : enregistré tel quel, affiché sans danger, retrouvé par la recherche.
+    let mut h = avec(&fiche("<script>x</script>", "", "h@x.fr"), "nom", "O'Neill\0");
+    h = avec(&h, "adresse", "\" onclick=\"x");
+    assert!(n.post("/adherents/nouveau", &h).await.vers.ends_with("?m=cree"));
+    let page = n.get("/adherents?q=oneill%20").await.corps + &n.get("/adherents?q=o'neill").await.corps;
+    assert!(page.contains("O'Neill") && !page.contains("<script>x") && !page.contains("\" onclick"));
+}
+
+#[sqlx::test]
+async fn fratrie_exacte_meme_en_simultane(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    n.post("/reglages/saison", &[("annee", &(nombre(&n.db, "SELECT max(annee)::bigint FROM saison").await + 1).to_string())]).await;
+    let (lina, adam) = (personne(&n.db, "Lina").await, personne(&n.db, "Adam").await);
+    let envoi = async |id: i64, prenom: &str, ne: &str| {
+        let f = [("version", "1"), ("prenom", prenom), ("nom", "Roux"), ("naissance", ne), ("lieu", "1"), ("responsable", "Paul Roux"), ("tel1", "06"), ("email", "roux@exemple.fr"), ("reglement", "1")];
+        n.post(&format!("/adherents/{id}/reinscrire"), &f).await
+    };
+    let (a, b) = tokio::join!(envoi(lina, "Lina", "2016-08-19"), envoi(adam, "Adam", "2018-10-05"));
+    // La seconde est refusée (fiche commune changée) ou obtient la remise : jamais deux pleins tarifs.
+    let saison = nombre(&n.db, "SELECT saison_id FROM reglages").await;
+    let pleins: i64 = sqlx::query_scalar("SELECT count(*) FROM adhesion WHERE saison_id = $1 AND NOT fratrie").bind(saison).fetch_one(&n.db).await.unwrap();
+    assert_eq!(pleins, 1, "{:?} {:?}", a.code, b.code);
+}
+
+#[sqlx::test]
+async fn modification_et_conflit(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let id = personne(&n.db, "Tom").await;
+    let url = format!("/adherents/{id}/modifier");
+    let f = vec![("version", "1"), ("prenom", "Tom"), ("nom", "Leroy"), ("naissance", "2010-04-18"), ("sexe", "M"), ("grade", "Bleue"), ("lieu", "2"), ("responsable", "Marc Leroy"), ("tel1", "06 39 98 10 08"), ("email", "leroy@exemple.fr"), ("adresse", "15 rue du Stade"), ("code_postal", "99200"), ("ville", "Sète"), ("reglement", "1"), ("droit_image", "1")];
+    assert!(n.get(&url).await.corps.contains("Marc Leroy"));
+    // Le tarif change entre-temps : la cotisation de Tom reste figée.
+    n.post("/reglages/tarifs", &[("base", "300"), ("reduit", "35"), ("fratrie", "15"), ("pass", "50"), ("plancher", "0"), ("cumul", "1")]).await;
+    assert!(n.post(&url, &f).await.vers.ends_with("?m=modifie"));
+    assert_eq!(du(&n.db, "Tom").await, 21500);
+    let d: serde_json::Value = sqlx::query_scalar("SELECT details FROM journal WHERE objet = 'personne' ORDER BY id DESC LIMIT 1").fetch_one(&n.db).await.unwrap();
+    assert_eq!(d["ville"], serde_json::json!(["Bourg-Exemple", "Sète"]));
+    assert!(d.get("nom").is_none(), "seuls les changements sont notés : {d}");
+    assert!(n.post(&url, &avec(&f, "ville", "Agde")).await.corps.contains("modifié cette fiche entre-temps"));
+    // Critère de tarif modifié : recalcul au tarif du jour.
+    let f = avec(&avec(&f, "version", "2"), "grade", "Noire");
+    assert!(n.post(&url, &f).await.vers.ends_with("?m=modifie"));
+    assert_eq!(du(&n.db, "Tom").await, 26500);
+    assert!(n.post(&url, &avec(&avec(&f, "version", "3"), "email", "roux@exemple.fr")).await.corps.contains("autre famille"));
+}
+
+#[sqlx::test]
+async fn validations_en_lot(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let saison = nombre(&n.db, "SELECT saison_id FROM reglages").await;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM adhesion WHERE saison_id = $1 AND licence IS NULL ORDER BY id").bind(saison).fetch_all(&n.db).await.unwrap();
+    let deja: i64 = sqlx::query_scalar("SELECT id FROM adhesion WHERE saison_id = $1 AND licence = 'FFJDA' LIMIT 1").bind(saison).fetch_one(&n.db).await.unwrap();
+    let ancienne: i64 = sqlx::query_scalar("SELECT id FROM adhesion WHERE saison_id <> $1 LIMIT 1").bind(saison).fetch_one(&n.db).await.unwrap();
+    let auj = chrono::Local::now().date_naive().to_string();
+    let lot = async |ids: &[i64], choix: &str, le: &str| {
+        let t: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        let mut f: Vec<(&str, &str)> = t.iter().map(|i| ("ids", i.as_str())).collect();
+        f.extend([("choix", choix), ("le", le)]);
+        n.post("/validations/licences", &f).await
+    };
+    let sans = async || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM adhesion WHERE saison_id = $1 AND licence IS NULL").bind(saison).fetch_one(&n.db).await.unwrap();
+    for intrus in [999_999, ancienne] {
+        let mut v = ids.clone();
+        v.push(intrus);
+        assert_eq!(lot(&v, "FFCO", &auj).await.code, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(lot(&ids, "INCONNUE", &auj).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(lot(&ids, "FFCO", "2999-01-01").await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(sans().await, ids.len() as i64, "rien n'a été enregistré");
+    let mut v = ids.clone();
+    v.push(deja);
+    assert_eq!(lot(&v, "FFCO", &auj).await.vers, "/validations/licences?m=licences");
+    assert_eq!(sans().await, 0);
+    let l: String = sqlx::query_scalar("SELECT licence FROM adhesion WHERE id = $1").bind(deja).fetch_one(&n.db).await.unwrap();
+    assert_eq!(l, "FFJDA", "une licence déjà validée n'est pas écrasée par un lot");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'validation'").await, ids.len() as i64);
+    n.post("/validations/licences/retirer", &[("ids", &deja.to_string())]).await;
+    assert_eq!(sans().await, 1);
+}
+
+#[sqlx::test]
+async fn nouvelle_saison_et_reinscription(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let annee = (nombre(&n.db, "SELECT max(annee)::bigint FROM saison").await + 1).to_string();
+    n.post("/reglages/saison", &[("annee", &annee)]).await;
+    n.post("/reglages/saison", &[("annee", &annee)]).await;
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM saison").await, 3, "double clic sans effet");
+    assert!(n.get("/adherents").await.corps.contains("Aucun adhérent"));
+    assert!(n.get("/reinscriptions").await.corps.contains("Jade"));
+    let id = personne(&n.db, "Inès").await;
+    let avant = nombre(&n.db, "SELECT count(*) FROM adhesion").await;
+    let feuille = n.get(&format!("/adherents/{id}/reinscrire")).await.corps;
+    assert!(feuille.contains("Julien Moreau") && feuille.contains("2013-11-20"), "informations reprises");
+    let f = vec![("version", "1"), ("prenom", "Inès"), ("nom", "Moreau"), ("naissance", "2013-11-20"), ("grade", "Bleue"), ("lieu", "1"), ("responsable", "Julien Moreau"), ("tel1", "06"), ("email", "moreau@exemple.fr")];
+    assert!(n.post(&format!("/adherents/{id}/reinscrire"), &f).await.corps.contains("règlement"));
+    let ok = avec(&f, "reglement", "1");
+    assert!(n.post(&format!("/adherents/{id}/reinscrire"), &ok).await.vers.ends_with("?m=reinscrit"));
+    assert!(n.post(&format!("/adherents/{id}/reinscrire"), &avec(&ok, "version", "2")).await.corps.contains("déjà inscrite"));
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM adhesion").await, avant + 1);
+    let l: Vec<Option<String>> = sqlx::query_scalar("SELECT licence FROM adhesion WHERE personne_id = $1 ORDER BY id").bind(id).fetch_all(&n.db).await.unwrap();
+    assert_eq!(l, [Some("FFJDA".into()), None], "l'ancienne saison est intacte, la nouvelle repart à zéro");
+}
+
+#[sqlx::test]
+async fn sante_reservee_et_tracee(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let id = personne(&n.db, "Chloé").await;
+    let url = format!("/adherents/{id}/sante");
+    let simple = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    assert_eq!(simple.get(&url).await.code, StatusCode::FORBIDDEN);
+    for u in ["/adherents".into(), format!("/adherents/{id}?onglet=dossier"), format!("/adherents/{id}")] {
+        assert!(!simple.get(&u).await.corps.contains("arachides"), "{u}");
+    }
+    assert!(n.get(&url).await.corps.contains("arachides"));
+    n.post(&url, &[("texte", "Asthme")]).await;
+    assert!(n.get(&url).await.corps.contains("Asthme"));
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'consultation'").await, 2);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE details::text ILIKE '%asthme%'").await, 0, "le contenu ne va jamais au journal");
+}
+
+#[sqlx::test]
+async fn filtres_et_tris(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let ordre = async |u: &str| -> Vec<String> { n.get(u).await.corps.split("<div><strong>").skip(1).map(|x| x.split('<').next().unwrap().to_string()).collect() };
+    assert_eq!(ordre("/adherents").await.len(), 12);
+    assert_eq!(ordre("/adherents?q=LEA+dup").await, ["Léa Dupont"]);
+    assert_eq!(ordre("/adherents?tri=age").await[0], "Hugo Dupont");
+    assert_eq!(ordre("/adherents?tri=age&inverse=1").await[0], "Karim Benali");
+    assert_eq!(ordre("/adherents?cours=Baby").await, ["Hugo Dupont", "Anna Faure"]);
+    assert_eq!(ordre("/adherents?lieu=Dojo+Sud&licence=oui").await, ["Milo Faure"]);
+    assert_eq!(ordre("/adherents?cours=Ados+%26+Adultes&tri=nom").await.len(), 4);
+    assert!(ordre("/adherents?tri=n%27importe&categorie=%00").await.is_empty());
+}
+
+#[sqlx::test]
+async fn secours_du_dernier_administrateur(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    assert!(utilisateurs::lien_de_secours(&n.db, "inconnu@x.fr").await.is_err());
+    let jeton = utilisateurs::lien_de_secours(&n.db, " DEMO@exemple.fr").await.unwrap();
+    let mdp = [("mdp", "un-nouveau-mot-de-passe"), ("mdp2", "un-nouveau-mot-de-passe")];
+    let r = Nav { cookie: String::new(), ..n.clone() }.post(&format!("/invitation/{jeton}"), &mdp).await;
+    assert_eq!(r.vers, "/", "{}", r.corps);
+    assert_eq!(n.get("/").await.vers, "/connexion", "les anciennes sessions sont fermées");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'invitation' AND auteur_id IS NULL").await, 1);
+}
