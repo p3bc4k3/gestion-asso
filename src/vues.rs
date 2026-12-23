@@ -12,6 +12,7 @@ pub async fn statique(Path(f): Path<String>) -> Resultat {
     let (t, c): (&str, &'static [u8]) = match f.as_str() {
         "app.css" => ("text/css; charset=utf-8", include_bytes!("../static/app.css")),
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/app.js")),
+        "theme.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/theme.js")),
         "htmx.min.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/htmx.min.js")),
         "icone.svg" => ("image/svg+xml", include_bytes!("../static/icone.svg")),
         "app.webmanifest" => ("application/manifest+json", include_bytes!("../static/app.webmanifest")),
@@ -59,6 +60,7 @@ fn tete(titre: &str) -> Markup {
             meta name="viewport" content="width=device-width,initial-scale=1";
             meta name="htmx-config" content=r#"{"includeIndicatorStyles":false,"allowEval":false,"historyCacheSize":0,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}"#;
             title { (titre) }
+            script src="/static/theme.js" {}
             link rel="stylesheet" href="/static/app.css";
             link rel="icon" href="/static/icone.svg";
             link rel="manifest" href="/static/app.webmanifest";
@@ -66,6 +68,13 @@ fn tete(titre: &str) -> Markup {
             script src="/static/app.js" defer {}
         }
     }
+}
+
+/// Clair, sombre ou comme l'appareil. Le choix reste sur cet appareil (theme.js).
+pub fn choix_theme(place: &str) -> Markup {
+    html! { fieldset.seg.theme { legend.cache { "Apparence" }
+        @for (v, t) in [("light", "Clair"), ("dark", "Sombre"), ("", "Auto")] { label { input type="radio" name={"theme-" (place)} value=(v) data-choix-theme="" checked[v.is_empty()]; span { (t) } } }
+    } }
 }
 
 /// Page sans menu : connexion, installation, erreurs.
@@ -151,6 +160,7 @@ impl<'a> Cadre<'a> {
                         (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))
                         (lien("journal", "/journal", "journal", "Journal", "d", Action::Administrer))
                         (lien("plus", "/plus", "plus", "Plus", "m", Action::Compte))
+                        div.d.apparence { (choix_theme("menu")) }
                         a.d.discret href="/securite" { "Sécurité" }
                         form.d.sortie method="post" action="/deconnexion" { button { "Se déconnecter" } }
                     }

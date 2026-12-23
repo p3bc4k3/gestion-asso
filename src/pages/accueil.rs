@@ -8,7 +8,7 @@ use crate::Etat;
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::Resultat;
 use crate::metier::euros;
-use crate::vues::{Cadre, ic};
+use crate::vues::{choix_theme, Cadre, ic};
 
 /// Pour la supervision : répond seulement si la base répond.
 pub async fn sante_service(State(st): State<Etat>) -> Resultat {
@@ -68,6 +68,9 @@ pub async fn plus(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) 
             a.r href="/securite" { span.bl { (ic("cle")) } div { strong { "Sécurité" } small { "Double authentification" } } (ic("suite")) }
             div.r { div { strong { (u.nom) } small { (u.email) ", " (u.role.libelle()) } } }
         }
+        h2 { "Apparence" }
+        (choix_theme("plus"))
+        p.foot { "Auto suit le réglage de votre appareil. Le choix vaut pour cet appareil seulement." }
         form.esp method="post" action="/deconnexion" { button.t.ko { "Se déconnecter" } }
     }).into_response())
 }
