@@ -114,6 +114,53 @@ impl Document {
         c.line_to(DROITE, y);
         c.stroke();
     }
+    /// Tableau sur autant de pages qu'il faut. Un texte trop long est raccourci avec « … ».
+    pub fn tableau(&mut self, titre: &str, titres: &[&str], lignes: &[Vec<String>]) {
+        const CORPS: f32 = 8.5;
+        self.bloc(GAUCHE, DROITE - GAUCHE, titre, 14.0, true);
+        self.y -= 10.0;
+        // Largeur utile de chaque colonne, réduite dans la même proportion si l'ensemble dépasse la page.
+        let mut l: Vec<f32> = titres.iter().enumerate().map(|(i, t)| lignes.iter().map(|x| largeur(&x[i], CORPS)).fold(largeur(t, CORPS) * 1.1, f32::max).min(170.0) + 10.0).collect();
+        let total: f32 = l.iter().sum();
+        let dispo = DROITE - GAUCHE;
+        if total > dispo {
+            l.iter_mut().for_each(|x| *x *= dispo / total);
+        }
+        let court = |t: &str, max: f32| {
+            if largeur(t, CORPS) <= max {
+                return t.to_string();
+            }
+            let mut c: Vec<char> = t.chars().collect();
+            while !c.is_empty() && largeur(&c.iter().collect::<String>(), CORPS) + CORPS > max {
+                c.pop();
+            }
+            c.into_iter().collect::<String>() + "…"
+        };
+        let entete = |d: &mut Document| {
+            let mut x = GAUCHE;
+            for (t, w) in titres.iter().zip(&l) {
+                d.ecrire(x, &court(t, w - 5.0), CORPS, true);
+                x += w;
+            }
+            d.y -= 5.0;
+            d.trait_(0.8);
+            d.y -= 11.0;
+        };
+        entete(self);
+        for ligne in lignes {
+            let n = self.pages.len();
+            self.place(14.0);
+            if self.pages.len() > n {
+                entete(self);
+            }
+            let mut x = GAUCHE;
+            for (t, w) in ligne.iter().zip(&l) {
+                self.ecrire(x, &court(t, w - 5.0), CORPS, false);
+                x += w;
+            }
+            self.y -= 14.0;
+        }
+    }
     pub fn finir(self, titre: &str) -> Vec<u8> {
         let mut pdf = Pdf::new();
         let r = |i: usize| Ref::new(i as i32);

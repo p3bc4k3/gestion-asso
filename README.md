@@ -1,9 +1,9 @@
 # Gestion d'association
 
-Adhérents, familles, tarifs, paiements, chèques, factures, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
+Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.3, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
+> **Version 0.4, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
 
 ## Essayer avec des données fictives
 
@@ -56,6 +56,15 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 docker compose logs sauvegarde                             # vérifier que la copie du jour est faite
 outils/restaurer.sh sauvegardes/gestion-AAAA-MM-JJ-HHMMSS.dump
 ```
+
+## Envoyer des e-mails
+
+1. Remplir les lignes `SMTP_…` du fichier `.env` avec les réglages de votre messagerie.
+2. Lancer `docker compose up -d`.
+3. Dans Réglages > E-mails, envoyer un test.
+
+Avec Gmail : activer la validation en deux étapes du compte, puis créer un « mot de passe d'application ». Les messageries limitent le nombre d'envois par jour.
+Tant que `ESSAI_LOCAL=1`, les e-mails sont préparés et affichés, mais aucun ne part.
 
 ## Mettre à jour
 

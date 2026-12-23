@@ -52,8 +52,10 @@ pub struct Facture {
     avoir_id: Option<i64>,
     auteur: String,
     paye: i64,
+    courriel: Option<String>,
 }
 const FACTURE: &str = "SELECT f.id, f.annee, f.rang, f.le, f.total, f.contenu, f.avoir_de, (SELECT id FROM facture v WHERE v.avoir_de = f.id) AS avoir_id, u.nom AS auteur,
+  (SELECT etat FROM courriel c WHERE c.facture_id = f.id ORDER BY (c.etat = 'echec'), c.id DESC LIMIT 1) AS courriel,
   coalesce((SELECT sum(x.centimes) FROM facture_adhesion fa JOIN affectation x ON x.adhesion_id = fa.adhesion_id JOIN reglement r ON r.id = x.reglement_id WHERE fa.facture_id = f.id AND r.etat NOT IN ('annule','rejete')), 0)::bigint AS paye
   FROM facture f JOIN utilisateur u ON u.id = f.auteur_id";
 
@@ -67,6 +69,9 @@ enum Statut {
 impl Facture {
     fn numero(&self) -> String {
         format!("{}-{:04}", self.annee, self.rang)
+    }
+    fn fichier(&self) -> String {
+        format!("{}-{}.pdf", if self.avoir_de.is_some() { "avoir" } else { "facture" }, self.numero())
     }
     fn titre(&self) -> String {
         format!("{} {}", if self.avoir_de.is_some() { "Avoir" } else { "Facture" }, self.numero())
@@ -109,6 +114,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
         trouve(&d.q, &format!("{} {} {}", f.numero().replace('-', " "), f.noms(), f.contenu.client))
             && match d.etat.as_str() {
                 "a-regler" => f.statut() == Statut::ARegler,
+                "non-envoyees" => f.courriel.as_deref().is_none_or(|e| e == "echec") && f.statut() != Statut::Annulee,
                 "acquittees" => f.statut() == Statut::Acquittee,
                 _ => true,
             }
@@ -121,7 +127,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
             @if !d.etat.is_empty() { input type="hidden" name="etat" value=(d.etat); }
             label.s { (ic("chercher")) input #q name="q" type="search" value=(d.q) placeholder="Nom, prénom ou numéro" aria-label="Rechercher une facture" autocomplete="off"; }
         }
-        div.cs role="group" aria-label="État" { @for (k, t) in [("", "Toutes"), ("a-regler", "À régler"), ("acquittees", "Acquittées")] { a href=(lien(k)) aria-current=[(d.etat == k).then_some("true")] { (t) } } }
+        div.cs role="group" aria-label="État" { @for (k, t) in [("", "Toutes"), ("a-regler", "À régler"), ("acquittees", "Acquittées"), ("non-envoyees", "Non envoyées")] { a href=(lien(k)) aria-current=[(d.etat == k).then_some("true")] { (t) } } }
         div #liste {
             div.cnt { span { (l.len()) " document" @if l.len() > 1 { "s" } } }
             div.g { @for f in &l { (f.ligne()) } @if l.is_empty() { p.empty { "Aucune facture" } } }
@@ -291,6 +297,8 @@ pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, 
     Ok(cadre.page(&f.titre(), html! {
         (retour("/factures", "Factures"))
         h1 { (f.titre()) } p { (f.etat()) } a.p.bt.esp href={"/factures/" (id) "/pdf"} download="" { "Télécharger le PDF" }
+        button.p.sec.esp hx-get={"/factures/" (id) "/courriel"} hx-target="#dlg" { "Envoyer par e-mail" }
+        @if let Some(e) = &f.courriel { p.foot { (match e.as_str() { "envoye" => "Déjà envoyée par e-mail.", "essai" => "Envoi simulé : essai, aucun e-mail n'est parti.", "echec" => "Le dernier envoi a échoué.", _ => "Envoi en cours." }) } }
         @if matches!(s, Statut::Acquittee | Statut::ARegler) && actuel != f.total { p.msg.att { "Le montant dû a changé depuis cette facture : " (euros(actuel)) " aujourd'hui. Faites un avoir, puis une nouvelle facture." } }
         div.esp {} (papier(&f.contenu, &f.titre(), f.le, f.total, html! { @if matches!(s, Statut::Acquittee | Statut::ARegler) {
             @for (p, m) in &l { div.l { small { (libelle_paiement(p)) } small.num { (euros(*m)) } } }
@@ -350,10 +358,67 @@ pub async fn avoir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     Ok(aller(&format!("/factures/{v}?m=avoir")))
 }
 
+/// Pièce jointe, dessinée au moment de l'envoi.
+pub async fn piece(st: &Etat, id: i64) -> anyhow::Result<crate::courrier::Piece> {
+    let f: Facture = sqlx::query_as(&format!("{FACTURE} WHERE f.id = $1")).bind(id).fetch_one(&st.db).await?;
+    let l = if f.avoir_de.is_none() { reglements(st, &f).await? } else { vec![] };
+    Ok(crate::courrier::Piece { nom: f.fichier(), pdf: dessiner(&f, &l) })
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Message {
+    envoi: String,
+    a: String,
+    objet: String,
+    corps: String,
+}
+fn vue_courriel(st: &Etat, f: &Facture, m: &Message, e: Option<&str>) -> Markup {
+    feuille("Envoyer par e-mail", Some(&format!("/factures/{}/courriel", f.id)), e, html! {
+        input type="hidden" name="envoi" value=(m.envoi);
+        (super::rappels::avis(st))
+        div.g { (champ("a", "À", &m.a, "email", true)) (champ("objet", "Objet", &m.objet, "text", true)) }
+        h2 { "Message" }
+        textarea.haut name="corps" maxlength="5000" required aria-label="Message" { (m.corps) }
+        p.foot { "Pièce jointe : " (f.fichier()) }
+        button.p.esp disabled[!st.courrier.pret()] { "Envoyer" }
+    })
+}
+pub async fn courriel(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
+    let f = une(&st, id).await?;
+    let a: String = sqlx::query_scalar("SELECT email FROM famille WHERE id = (SELECT famille_id FROM facture WHERE id = $1)").bind(id).fetch_one(&st.db).await?;
+    let k = &f.contenu;
+    let doc = if f.avoir_de.is_some() { "l'avoir" } else { "la facture" };
+    let m = Message { envoi: crate::auth::jeton()[..32].into(), a, objet: format!("{}, {}", f.titre(), k.association), corps: format!("Bonjour {},\n\nVous trouverez ci-joint {doc} n° {} pour la saison {}.\n\nMerci,\n{}", k.client, f.numero(), k.saison, k.association) };
+    Ok(vue_courriel(&st, &f, &m, None).into_response())
+}
+pub async fn envoyer_courriel(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(mut m): Form<Message>) -> Resultat {
+    use super::rappels::texte;
+    let f = une(&st, id).await?;
+    m.objet = texte(&m.objet, 200).replace('\n', " ");
+    m.corps = texte(&m.corps, 5000);
+    let refuser = |e: &str| Ok(a_corriger(vue_courriel(&st, &f, &m, Some(e))));
+    if !st.courrier.pret() {
+        return refuser("L'envoi d'e-mails n'est pas configuré.");
+    }
+    let Some(a) = super::utilisateurs::email_valable(&m.a) else { return refuser("Cette adresse e-mail n'est pas valable.") };
+    if m.objet.is_empty() || m.corps.is_empty() || m.envoi.len() != 32 {
+        return refuser("Indiquez un objet et un message.");
+    }
+    let mut tx = st.db.begin().await?;
+    let n: Option<i64> = sqlx::query_scalar("INSERT INTO courriel (famille_id, genre, facture_id, destinataire, objet, corps, auteur_id, envoi, rang) SELECT famille_id, 'facture', id, $2, $3, $4, $5, $6, 0 FROM facture WHERE id = $1 ON CONFLICT DO NOTHING RETURNING id")
+        .bind(id).bind(&a).bind(&m.objet).bind(&m.corps).bind(u.id).bind(&m.envoi).fetch_optional(&mut *tx).await?;
+    if n.is_some() {
+        journal::ecrire(&mut tx, Some(u.id), "envoi", "facture", Some(id), json!({"texte": format!("à {a}")})).await?;
+    }
+    tx.commit().await?;
+    tokio::spawn(crate::courrier::vider(st.clone()));
+    Ok(aller("/courriels?m=courriels"))
+}
+
 pub async fn pdf(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
     let f = une(&st, id).await?;
     let l = if f.avoir_de.is_none() { reglements(&st, &f).await? } else { vec![] };
-    let nom = format!("{}-{}.pdf", if f.avoir_de.is_some() { "avoir" } else { "facture" }, f.numero());
+    let nom = f.fichier();
     Ok(([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{nom}\""))], dessiner(&f, &l)).into_response())
 }
 fn dessiner(f: &Facture, l: &[(Paiement, i64)]) -> Vec<u8> {

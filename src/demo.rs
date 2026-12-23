@@ -74,6 +74,10 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
             .bind(fam).bind(saison).bind(mode).bind(m).bind(if cheque { format!("00012{rang:02}") } else { String::new() }).bind(cheque).bind(dans).bind(if cheque { "recu" } else { "valide" }).bind(rang as i32).fetch_one(&mut *tx).await?;
         sqlx::query("INSERT INTO affectation (reglement_id, adhesion_id, centimes) VALUES ($1,$2,$3)").bind(r).bind(adh).bind(m).execute(&mut *tx).await?;
     }
+    for (i, (prenom, m, dans)) in [("Tom", 5000, None), ("Inès", 5000, Some(1))].into_iter().enumerate() {
+        sqlx::query("INSERT INTO caution (adhesion_id, mode, centimes, le, mois, auteur_id, envoi) SELECT a.id, 'cheque', $1, current_date - 30, (date_trunc('month', current_date) + make_interval(months => $2))::date, (SELECT min(id) FROM utilisateur), $3 FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $4 AND a.saison_id = $5")
+            .bind(m).bind(dans).bind(format!("demo-{i}")).bind(prenom).bind(saison).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

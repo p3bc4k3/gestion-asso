@@ -74,6 +74,7 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
     let banque: i64 = l.iter().filter(|p| p.compte() && p.etat != "recu").map(|p| part(p.id)).sum();
     let somme = |g: &str| lignes.iter().filter(|x| x.2 == g).map(|x| x.1).sum::<i64>();
     let reste = a.reste();
+    let cautions = super::cautions::bloc(st, a, modif).await?;
     let factures = super::factures::bloc(st, a, modif).await?;
     Ok(html! {
         @if a.adhesion_id.is_none() { div.g.esp { p.empty { "Pas d'inscription cette saison" } } }
@@ -82,6 +83,7 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
                 div { span.sub { (if reste < 0 { "Trop-perçu" } else { "Reste à régler" }) } span.num.ok[reste == 0].att[reste != 0] { (euros(reste.abs())) } }
                 @if modif && reste > 0 { button.p hx-get={"/adherents/" (a.id) "/paiement"} hx-target="#dlg" { "Enregistrer un paiement" } }
             }
+            @if modif && (reste > 0 || a.doc_type.is_none()) { button.t hx-get={"/rappels/message?ids=" (a.famille_id) "&genre=" (if reste <= 0 { "certificat" } else if a.doc_type.is_none() { "deux" } else { "paiement" })} hx-target="#dlg" { (ic("cloche")) "Envoyer un rappel" } }
             h2 { "Paiements" }
             div.g {
                 @for p in &l {
@@ -94,6 +96,7 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
             }
             @if a.paye > 0 && a.paye != banque { p.foot { "Reçu : " (euros(a.paye)) ", dont " (euros(a.paye - banque)) " en chèques pas encore déposés." } }
             (factures)
+            (cautions)
             h2 { "Montant dû " (c.saison) }
             div.g {
                 @for (t, m, _) in &lignes { div.r { div { (t) } span.num { (euros(*m)) } } }

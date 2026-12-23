@@ -203,13 +203,13 @@ impl Filtre {
         let v: Vec<(&str, &String)> = f.paires().into_iter().filter(|p| !p.1.is_empty()).collect();
         format!("/adherents?{}", serde_html_form::to_string(&v).unwrap_or_default())
     }
-    fn paires(&self) -> [(&'static str, &String); 9] {
+    pub fn paires(&self) -> [(&'static str, &String); 9] {
         [("q", &self.q), ("cours", &self.cours), ("categorie", &self.categorie), ("lieu", &self.lieu), ("licence", &self.licence), ("dossier", &self.dossier), ("paiement", &self.paiement), ("tri", &self.tri), ("inverse", &self.inverse)]
     }
     fn actifs(&self) -> usize {
         [&self.categorie, &self.lieu, &self.licence, &self.dossier, &self.paiement].iter().filter(|x| !x.is_empty()).count()
     }
-    fn garde(&self, a: &Adherent, c: &Contexte) -> bool {
+    pub fn garde(&self, a: &Adherent, c: &Contexte) -> bool {
         let cat = c.categorie(a.naissance);
         let egal = |f: &str, v: Option<&str>| f.is_empty() || v == Some(f);
         trouve(&self.q, &format!("{} {} {} {} {}", a.prenom, a.nom, a.prenom, a.email, a.responsable))
@@ -291,7 +291,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
             @for k in c.cours() { a href=(f.lien(|x| x.cours = k.into())) aria-current=[(f.cours == k).then_some("true")] { (k) } }
         }
         div #liste {
-            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.lieu.clear(); x.licence.clear(); x.dossier.clear(); x.paiement.clear(); })) { "Effacer les filtres" } } }
+            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.lieu.clear(); x.licence.clear(); x.dossier.clear(); x.paiement.clear(); })) { "Effacer les filtres" } } @if modif && !l.is_empty() { a.t href=(ici.replacen("/adherents", "/exports", 1)) { "Exporter" } } }
             @if l.is_empty() { div.g { p.empty { "Aucun adhérent trouvé" } } }
             @for (t, g) in &groupes {
                 @if let Some(t) = t { div.gh { (t) span { (g.len()) } } }

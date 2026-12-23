@@ -38,6 +38,9 @@ pub fn ic(n: &str) -> Markup {
         "presences" => r#"<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4M9 15.5l2 2 4-4"/>"#,
         "cheques" => r#"<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h7M6 14h4M15 14.5l1.5-1.5 1.5 1.5"/>"#,
         "facture" => r#"<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h5"/>"#,
+        "cloche" => r#"<path d="M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4"/>"#,
+        "stats" => r#"<path d="M5 20V11M12 20V4M19 20v-6"/>"#,
+        "export" => r#"<path d="M12 15V3M8 7l4-4 4 4M5 12v8h14v-8"/>"#,
         "crayon" => r#"<path d="M4 20l1-5L16 4l4 4L9 19z"/>"#,
         "ajouter" => r#"<path d="M12 5v14M5 12h14"/>"#,
         "reglages" => r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>"#,
@@ -89,6 +92,9 @@ fn message(code: &str) -> Option<&'static str> {
         "avoir" => "Avoir créé",
         "association" => "Coordonnées enregistrées",
         "prochaine" => "Tarifs de la prochaine saison enregistrés",
+        "courriel" => "Test envoyé : vérifiez la boîte de réception",
+        "courriels" => "Envoi lancé",
+        "caution" => "Caution enregistrée",
         "paye" => "Paiement enregistré",
         "annule" => "Paiement annulé",
         "rejete" => "Chèque marqué rejeté",
@@ -120,7 +126,7 @@ impl<'a> Cadre<'a> {
     }
     pub fn page(self, titre: &str, contenu: Markup) -> Markup {
         let lien = |cle: &str, href: &str, icone: &str, t: &str, classe: &str, a: Action| {
-            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "factures" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
+            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "factures" | "rappels" | "statistiques" | "exports" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
             html! { @if self.u.peut(a) { a class=(classe) href=(href) aria-current=[ici.then_some("page")] { (ic(icone)) (t) } } }
         };
         html! {
@@ -136,7 +142,10 @@ impl<'a> Cadre<'a> {
                         (lien("cheques", "/cheques", "cheques", "Chèques", "", Action::ModifierAdherents))
                         (lien("validations", "/validations/licences", "licence", "Licences", "d", Action::ModifierAdherents))
                         (lien("factures", "/factures", "facture", "Factures", "d", Action::ModifierAdherents))
+                        (lien("rappels", "/rappels", "cloche", "Rappels", "d", Action::ModifierAdherents))
                         (lien("reinscriptions", "/reinscriptions", "revenir", "Réinscriptions", "d", Action::ModifierAdherents))
+                        (lien("statistiques", "/statistiques", "stats", "Statistiques", "d", Action::VoirAdherents))
+                        (lien("exports", "/exports", "export", "Exports", "d", Action::ModifierAdherents))
                         (lien("utilisateurs", "/utilisateurs", "cle", "Comptes", "d", Action::Administrer))
                         (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))
                         (lien("journal", "/journal", "journal", "Journal", "d", Action::Administrer))

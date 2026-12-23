@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::adherents::{ADHERENT, Adherent, Categorie, Contexte};
 use super::presences::planning;
 use super::saisie::recalculer;
+use crate::courrier::Courrier;
 use crate::droits::Utilisateur;
 use crate::erreurs::Resultat;
 use crate::metier::{JOURS, centimes, euros};
@@ -67,6 +68,8 @@ pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, 
             div.r { div { (nom) br; small.att[adresse.is_empty()] { (if adresse.is_empty() { "Adresse à compléter avant la première facture" } else { &adresse }) } } }
             button.r.t hx-get="/reglages/association" hx-target="#dlg" { "Modifier les coordonnées et mentions" }
         }
+        h2 { "E-mails" }
+        div.g { button.r hx-get="/reglages/courriel" hx-target="#dlg" { div { "Envoi des factures et rappels" br; small { (match &*st.courrier { Courrier::Essai => "Essai : aucun e-mail ne part".to_string(), Courrier::Absent => "Pas encore configuré".into(), Courrier::Smtp { adresse, .. } => format!("Depuis {adresse}") }) } } (ic("suite")) } }
         h2 { "Planning des cours" }
         div.g {
             @for k in &cours { button.r hx-get={"/reglages/creneau?id=" (k.id)} hx-target="#dlg" { div { strong.an[!k.actif] { (JOURS[k.jour as usize - 1]) ", " (k.horaire()) } small { (k.titre()) ", " (k.lieu) @if !k.actif { ", retiré du planning" } } } (ic("suite")) } }
@@ -256,6 +259,36 @@ pub async fn enregistrer_association(State(st): State<Etat>, Extension(u): Exten
     Ok(aller("/reglages?m=association"))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Essai {
+    a: String,
+}
+fn vue_test(st: &Etat, a: &str, e: Option<&str>) -> Markup {
+    feuille("E-mails", Some("/reglages/courriel"), e, html! {
+        @match &*st.courrier {
+            Courrier::Smtp { adresse, .. } => {
+                p.msg { "Les e-mails partent de " b { (adresse) } ". Les réponses vont à l'adresse de contact de l'association, si c'est un e-mail." }
+                div.g { (champ("a", "Envoyer un test à", a, "email", true)) }
+                button.p.esp { "Envoyer le test" }
+            }
+            _ => (super::rappels::avis(st))
+        }
+        p.foot { "Le serveur d'envoi et son mot de passe se règlent dans le fichier .env du serveur, jamais ici : ils ne se retrouvent ainsi ni dans la base, ni dans les sauvegardes." }
+    })
+}
+pub async fn courriel(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) -> Resultat {
+    Ok(vue_test(&st, &u.email, None).into_response())
+}
+pub async fn tester_courriel(State(st): State<Etat>, Form(f): Form<Essai>) -> Resultat {
+    let Some(a) = super::utilisateurs::email_valable(&f.a) else { return Ok(a_corriger(vue_test(&st, &f.a, Some("Cette adresse e-mail n'est pas valable.")))) };
+    match crate::courrier::envoyer(&st, &a, "Test d'envoi", "Si vous lisez ce message, l'envoi des e-mails fonctionne.", None).await {
+        Ok(true) => Ok(aller("/reglages?m=courriel")),
+        Ok(false) => Ok(a_corriger(vue_test(&st, &a, Some("Essai : aucun e-mail ne part.")))),
+        Err(e) => Ok(a_corriger(vue_test(&st, &a, Some(&format!("L'envoi a échoué : {e:#}"))))),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Lieu {
     nom: String,
@@ -335,6 +368,7 @@ pub async fn journal(State(st): State<Etat>, Extension(u): Extension<Utilisateur
         let l: Vec<Rangee> = sqlx::query_as("SELECT j.id, j.le, u.nom AS auteur, j.action, j.objet, j.details,
               CASE WHEN j.objet IN ('personne','sante','licences','documents') THEN (SELECT prenom || ' ' || nom FROM personne WHERE id = j.objet_id)
                    WHEN j.objet = 'paiement' THEN (SELECT string_agg(p.prenom || ' ' || p.nom, ', ') FROM affectation x JOIN adhesion a ON a.id = x.adhesion_id JOIN personne p ON p.id = a.personne_id WHERE x.reglement_id = j.objet_id)
+                   WHEN j.objet = 'caution' THEN (SELECT p.prenom || ' ' || p.nom FROM caution x JOIN adhesion a ON a.id = x.adhesion_id JOIN personne p ON p.id = a.personne_id WHERE x.id = j.objet_id)
                    WHEN j.objet = 'facture' THEN (SELECT annee || '-' || lpad(rang::text, 4, '0') FROM facture WHERE id = j.objet_id)
                    WHEN j.objet = 'utilisateur' THEN (SELECT nom FROM utilisateur WHERE id = j.objet_id) END AS cible
               FROM journal j LEFT JOIN utilisateur u ON u.id = j.auteur_id WHERE ($1::bigint IS NULL OR j.id < $1) ORDER BY j.id DESC LIMIT $2")
@@ -371,6 +405,10 @@ fn libelle(action: &str, objet: &str) -> String {
         "recalcul" => return "Montant recalculé".into(),
         "facture" => return "Facture créée".into(),
         "avoir" => return "Avoir créé".into(),
+        "rappel" => return "Rappels envoyés".into(),
+        "renvoi" => return "E-mail renvoyé".into(),
+        "envoi" => return "Facture envoyée par e-mail".into(),
+        "export" => return "Export de la liste".into(),
         "creation" => "Création",
         "modification" => "Modification",
         "validation" => "Validation",

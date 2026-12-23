@@ -33,8 +33,8 @@ document.addEventListener('htmx:afterRequest', e => { if (e.detail.elt.id === 'f
 function compter() {
   const f = document.getElementById('lot');
   if (!f) return;
-  const c = [...f.querySelectorAll('[name=ids]:checked')], caches = c.filter(x => x.closest('[hidden]')).length, n = c.length, mot = f.dataset.mot || 'personne', un = f.dataset.mot ? 'un' : 'une', somme = c.reduce((t, x) => t + +(x.dataset.centimes || 0), 0), go = document.getElementById('go');
-  document.getElementById('coches').textContent = n ? `, ${n} coché${n > 1 ? 's' : ''}${caches ? `, dont ${caches} hors recherche` : ''}` : '';
+  const c = [...f.querySelectorAll('[name=ids]:checked')], caches = c.filter(x => x.closest('[hidden]')).length, n = c.length, mot = f.dataset.mot || 'personne', un = f.dataset.mot === 'chèque' ? 'un' : 'une', somme = c.reduce((t, x) => t + +(x.dataset.centimes || 0), 0), go = document.getElementById('go');
+  document.getElementById('coches').textContent = n ? `, ${n} coché${mot === 'chèque' || mot === 'personne' ? '' : 'e'}${n > 1 ? 's' : ''}${caches ? `, dont ${caches} hors recherche` : ''}` : '';
   if (go) { go.disabled = !n; go.textContent = n ? somme ? `Déposer ${n} ${mot}${n > 1 ? 's' : ''}, ${(somme / 100).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' })}` : `Continuer avec ${n} ${mot}${n > 1 ? 's' : ''}` : `Cochez au moins ${un} ${mot}`; }
   const vus = [...f.querySelectorAll('[data-texte]:not([hidden]) [name=ids]')], tout = f.querySelector('[data-tout]');
   if (tout) tout.textContent = vus.length && vus.every(x => x.checked) ? 'Tout décocher' : 'Tout cocher';

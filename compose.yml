@@ -7,6 +7,11 @@ services:
     environment:
       DATABASE_URL: postgres://gestion:${MOT_DE_PASSE_BASE:?à définir dans .env}@base/gestion
       ESSAI_LOCAL: ${ESSAI_LOCAL:-0}
+      SMTP_SERVEUR: ${SMTP_SERVEUR:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_UTILISATEUR: ${SMTP_UTILISATEUR:-}
+      SMTP_MOT_DE_PASSE: ${SMTP_MOT_DE_PASSE:-}
+      SMTP_EXPEDITEUR: ${SMTP_EXPEDITEUR:-}
     # Visible seulement depuis cette machine : le proxy HTTPS fait le lien avec l'extérieur.
     ports: ["127.0.0.1:${PORT:-8080}:8080"]
     depends_on:

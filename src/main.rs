@@ -1,5 +1,5 @@
 use anyhow::Context;
-use gestion_asso::{Etat, application, demo, ouvrir_base, pages::{installation, utilisateurs}};
+use gestion_asso::{Etat, courrier, application, demo, ouvrir_base, pages::{installation, utilisateurs}};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,10 +27,13 @@ async fn main() -> anyhow::Result<()> {
         println!("\n  Première installation. Code à saisir sur la page d'installation :\n\n      {code}\n");
     }
     let cookie_sur = std::env::var("ESSAI_LOCAL").as_deref() != Ok("1");
+    let courrier = std::sync::Arc::new(courrier::Courrier::depuis_env(!cookie_sur)?);
+    let etat = Etat { db, cookie_sur, courrier };
+    courrier::reprendre(&etat).await?;
     let adresse = std::env::var("ADRESSE").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let ecoute = tokio::net::TcpListener::bind(&adresse).await?;
     tracing::info!("à l'écoute sur http://{adresse}");
-    axum::serve(ecoute, application(Etat { db, cookie_sur })).with_graceful_shutdown(arret()).await?;
+    axum::serve(ecoute, application(etat)).with_graceful_shutdown(arret()).await?;
     Ok(())
 }
 

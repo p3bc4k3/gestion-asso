@@ -3,6 +3,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use gestion_asso::courrier::Courrier;
 use gestion_asso::droits::{Action, ROUTES, Role, Utilisateur};
 use gestion_asso::{Etat, application, auth, demo, pages::{installation, utilisateurs}};
 use http_body_util::BodyExt;
@@ -32,7 +33,10 @@ struct Nav {
 }
 impl Nav {
     fn new(db: &PgPool) -> Nav {
-        Nav { app: application(Etat { db: db.clone(), cookie_sur: true }), db: db.clone(), cookie: String::new() }
+        Nav { app: application(Etat { db: db.clone(), cookie_sur: true, courrier: Default::default() }), db: db.clone(), cookie: String::new() }
+    }
+    fn avec_courrier(&self, c: Courrier) -> Nav {
+        Nav { app: application(Etat { db: self.db.clone(), cookie_sur: true, courrier: std::sync::Arc::new(c) }), ..self.clone() }
     }
     async fn comme(&self, id: i64) -> Nav {
         let j = auth::ouvrir(&self.db, id).await.unwrap();
@@ -600,4 +604,151 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     n.post("/reglages/association", &[("nom", "Club"), ("adresse", "2 rue <b>\r\n99100 Ville"), ("mentions", "Mention")]).await;
     let r = n.post("/factures", &[("personne", &pk), ("ids", &k)]).await;
     assert!(n.get(&r.vers).await.corps.contains("2 rue &lt;b&gt;<br>99100 Ville"));
+}
+
+/// Faux serveur d'e-mails : garde les messages reçus et refuse les adresses « refuse@ ».
+async fn boite() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let recus = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let r = recus.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let r = r.clone();
+            tokio::spawn(async move {
+                let (e, mut o) = s.into_split();
+                let mut lignes = BufReader::new(e).lines();
+                o.write_all(b"220 essai\r\n").await.unwrap();
+                while let Ok(Some(x)) = lignes.next_line().await {
+                    let rep: &[u8] = if x.starts_with("RCPT") && x.contains("refuse@") { b"550 inconnu\r\n" } else if x == "DATA" { b"354 ok\r\n" } else if x.starts_with("QUIT") { b"221 fin\r\n" } else { b"250 ok\r\n" };
+                    if o.write_all(rep).await.is_err() { return }
+                    if x == "DATA" {
+                        let mut m = String::new();
+                        while let Ok(Some(x)) = lignes.next_line().await {
+                            if x == "." { break }
+                            m += &(x + "\n");
+                        }
+                        r.lock().unwrap().push(m);
+                        o.write_all(b"250 ok\r\n").await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (port, recus)
+}
+async fn attendre(db: &PgPool) {
+    for _ in 0..100 {
+        if nombre(db, "SELECT count(*) FROM courriel WHERE etat IN ('a_envoyer', 'en_cours')").await == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("les e-mails ne partent pas");
+}
+async fn famille(db: &PgPool, prenom: &str) -> String {
+    sqlx::query_scalar::<_, i64>("SELECT famille_id FROM personne WHERE prenom = $1").bind(prenom).fetch_one(db).await.unwrap().to_string()
+}
+
+#[sqlx::test]
+async fn rappels_et_factures_par_courriel(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    // Hugo Dupont doit de l'argent et un certificat ; Léa Dupont, de l'argent seulement ; Roux, de l'argent.
+    let (dupont, roux, karim) = (famille(&n.db, "Hugo").await, famille(&n.db, "Lina").await, famille(&n.db, "Karim").await);
+    let compte = async |g: &str| n.get(&format!("/rappels?genre={g}")).await.corps.matches("name=\"ids\"").count();
+    assert_eq!((compte("paiement").await, compte("certificat").await, compte("deux").await), (4, 2, 4));
+    let vu = n.get(&format!("/rappels/message?genre=certificat&ids={dupont}&ids={roux}")).await.corps;
+    assert!(vu.contains("Hugo : certificat") && !vu.contains("Lina") && !vu.contains("à régler\n"), "{vu}");
+    let msg = |envoi: &'static str| vec![("envoi", envoi), ("genre", "deux"), ("ids", dupont.as_str()), ("ids", roux.as_str()), ("ids", karim.as_str()), ("objet", "Dossier\r\nBcc: x@x.fr"), ("corps", "Bonjour [responsable],\n[détail]\n[association] [autre]")];
+    // Essai : préparé, jamais envoyé. Double clic : une seule fois. Karim ne doit rien, il ne reçoit rien.
+    let m = msg(ENVOI);
+    tokio::join!(n.post("/rappels", &m), n.post("/rappels", &m));
+    attendre(&n.db).await;
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM courriel WHERE etat = 'essai'").await, 2);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM courriel").await, 2);
+    // Sans configuration : refusé clairement.
+    let absent = n.avec_courrier(Courrier::Absent);
+    assert_eq!(absent.post("/rappels", &msg("a123456789abcdef0123456789abcdef")).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    // Avec un vrai serveur, et une adresse refusée.
+    sqlx::query("UPDATE famille SET email = 'refuse@exemple.fr' WHERE id = $1").bind(roux.parse::<i64>().unwrap()).execute(&n.db).await.unwrap();
+    let (port, recus) = boite().await;
+    let transport = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1").port(port).build();
+    let vrai = n.avec_courrier(Courrier::Smtp { transport, adresse: "club@exemple.fr".parse().unwrap() });
+    assert_eq!(vrai.post("/rappels", &msg("b123456789abcdef0123456789abcdef")).await.vers, "/courriels?m=courriels");
+    attendre(&n.db).await;
+    {
+        let r = recus.lock().unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].contains("To: dupont@exemple.fr") && r[0].contains("Judo Club Exemple") && r[0].contains("Reply-To: contact@exemple.fr"), "{}", r[0]);
+        assert!(!r[0].lines().any(|l| l.starts_with("Bcc")), "l'objet n'ajoute pas de destinataire");
+    }
+    let echec = nombre(&n.db, "SELECT id FROM courriel WHERE etat = 'echec'").await;
+    assert!(vrai.get(&format!("/courriels/{echec}")).await.corps.contains("Renvoyer"));
+    assert_eq!(vrai.post(&format!("/courriels/{echec}/renvoyer"), &[]).await.vers, "/courriels?m=courriels");
+    attendre(&n.db).await;
+    // Facture : PDF joint, puis sortie de la liste « non envoyées ».
+    let k = adhesion(&n.db, "Karim").await.to_string();
+    let f = n.post("/factures", &[("personne", &personne(&n.db, "Karim").await.to_string()), ("ids", &k)]).await.vers;
+    let f = f.split('?').next().unwrap();
+    assert!(n.get("/factures?etat=non-envoyees").await.corps.contains("Karim"));
+    let c = [("envoi", "c123456789abcdef0123456789abcdef"), ("a", "benali@exemple.fr"), ("objet", "Votre facture"), ("corps", "Bonjour")];
+    assert_eq!(vrai.post(&format!("{f}/courriel"), &c).await.vers, "/courriels?m=courriels");
+    attendre(&n.db).await;
+    assert!(recus.lock().unwrap().last().unwrap().contains("application/pdf"));
+    assert!(!n.get("/factures?etat=non-envoyees").await.corps.contains("Karim"));
+    // Arrêt en plein envoi : jamais renvoyé tout seul.
+    sqlx::query("UPDATE courriel SET etat = 'en_cours'").execute(&n.db).await.unwrap();
+    let avant = recus.lock().unwrap().len();
+    gestion_asso::courrier::reprendre(&Etat { db: n.db.clone(), cookie_sur: true, courrier: Default::default() }).await.unwrap();
+    attendre(&n.db).await;
+    assert_eq!(recus.lock().unwrap().len(), avant);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM courriel WHERE etat <> 'echec'").await, 0);
+}
+
+#[sqlx::test]
+async fn cautions_separees(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    let (karim, du_avant) = (personne(&n.db, "Karim").await, reste(&n.db, "Karim").await);
+    let url = format!("/adherents/{karim}/caution");
+    let j = auj();
+    let f = vec![("envoi", ENVOI), ("mode", "cheque"), ("montant", "60"), ("le", &j), ("mois", "")];
+    for (k, v) in [("montant", "0"), ("mode", "or"), ("le", "2999-01-01"), ("mois", "2001-01-01")] {
+        assert_eq!(saisie.post(&url, &avec(&f, k, v)).await.code, StatusCode::UNPROCESSABLE_ENTITY, "{k}={v}");
+    }
+    tokio::join!(saisie.post(&url, &f), saisie.post(&url, &f));
+    let id = nombre(&n.db, "SELECT max(id) FROM caution").await;
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM caution").await, 3, "deux de la démonstration, une créée");
+    assert_eq!(reste(&n.db, "Karim").await, du_avant, "la cotisation ne bouge pas");
+    let a = |x: &str| format!("/cautions/{id}/{x}");
+    assert_eq!(saisie.post(&a("encaisser"), &[]).await.code, StatusCode::FORBIDDEN);
+    assert_eq!(n.post(&a("rembourser"), &[("montant", "60")]).await.code, StatusCode::UNPROCESSABLE_ENTITY, "pas encore encaissée");
+    assert!(n.post(&a("encaisser"), &[]).await.vers.ends_with("m=caution"));
+    assert_eq!(saisie.post(&a("rendre"), &[]).await.code, StatusCode::UNPROCESSABLE_ENTITY, "déjà encaissée");
+    assert_eq!(n.post(&a("rembourser"), &[("montant", "61")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(n.post(&a("rembourser"), &[("montant", "40")]).await.code, StatusCode::UNPROCESSABLE_ENTITY, "motif demandé");
+    assert!(n.post(&a("rembourser"), &[("montant", "40"), ("motif", "Kimono perdu")]).await.vers.ends_with("m=caution"));
+    assert!(n.get(&format!("/cautions/{id}")).await.corps.contains("Kimono perdu"));
+    assert!(sqlx::query("UPDATE caution SET centimes = 1").execute(&n.db).await.is_err());
+}
+
+#[sqlx::test]
+async fn statistiques_et_exports(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let vu = n.get("/statistiques").await.corps;
+    assert!(vu.contains("<b>12</b>") && vu.contains("Aucun appel enregistré"));
+    sqlx::query("UPDATE personne SET nom = '=cmd|x' WHERE prenom = 'Karim'").execute(&n.db).await.unwrap();
+    let r = n.post("/exports", &[("format", "csv"), ("colonne", "nom"), ("colonne", "prenom"), ("colonne", "reste"), ("cours", "Ados & Adultes")]).await;
+    let l: Vec<&str> = r.corps.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(l[0], "Nom;Prénom;Reste (€)");
+    assert_eq!(l.len(), 5);
+    assert!(l.contains(&"'=cmd|x;Karim;0,00") && l.contains(&"L'Hermitte;Élodie;0,00"), "{l:?}");
+    assert_eq!(n.post("/exports", &[("format", "csv")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let tout = ["nom", "prenom", "naissance", "age", "sexe", "cours", "lieu", "sante"].map(|c| ("colonne", c));
+    let r = n.post("/exports", &[&tout[..], &[("format", "csv")]].concat()).await;
+    assert!(!r.corps.contains("arachides"));
+    assert!(n.post("/exports", &[&tout[..7], &[("format", "pdf")]].concat()).await.corps.starts_with("%PDF"));
+    assert_eq!(n.post("/exports", &[&tout[..7], &[("colonne", "email"), ("format", "pdf")]].concat()).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'export'").await, 3);
 }

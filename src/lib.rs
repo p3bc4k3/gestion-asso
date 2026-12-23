@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod courrier;
 pub mod demo;
 pub mod droits;
 pub mod erreurs;
@@ -18,6 +19,7 @@ pub struct Etat {
     pub db: PgPool,
     /// Cookies réservés au HTTPS. Désactivable seulement pour un essai local.
     pub cookie_sur: bool,
+    pub courrier: std::sync::Arc<courrier::Courrier>,
 }
 
 /// Met la base à jour, puis ouvre les connexions de l'application avec un compte restreint :
@@ -74,6 +76,23 @@ pub fn application(st: Etat) -> Router {
         .route("/factures/{id}/pdf", get(factures::pdf))
         .route("/factures/{id}/avoir", get(factures::demander_avoir).post(factures::avoir))
         .route("/reglages/association", get(reglages::association).post(reglages::enregistrer_association))
+        .route("/rappels", get(rappels::liste).post(rappels::envoyer))
+        .route("/rappels/message", get(rappels::message))
+        .route("/rappels/apercu", post(rappels::apercu))
+        .route("/courriels", get(rappels::courriels))
+        .route("/courriels/{id}", get(rappels::courriel))
+        .route("/courriels/{id}/renvoyer", post(rappels::renvoyer))
+        .route("/factures/{id}/courriel", get(factures::courriel).post(factures::envoyer_courriel))
+        .route("/reglages/courriel", post(reglages::tester_courriel).get(reglages::courriel))
+        .route("/adherents/{id}/caution", get(cautions::nouvelle).post(cautions::creer))
+        .route("/cautions/{id}", get(cautions::detail))
+        .route("/cautions/{id}/rendre", post(cautions::rendre))
+        .route("/cautions/{id}/mois", post(cautions::changer_mois))
+        .route("/cautions/{id}/annuler", post(cautions::annuler))
+        .route("/cautions/{id}/encaisser", post(cautions::encaisser))
+        .route("/cautions/{id}/rembourser", post(cautions::rembourser))
+        .route("/statistiques", get(statistiques::voir))
+        .route("/exports", get(statistiques::exports).post(statistiques::exporter))
         .route("/presences", get(presences::voir).post(presences::pointer))
         .route("/presences/chercher", get(presences::chercher))
         .route("/presences/invite", post(presences::invite))

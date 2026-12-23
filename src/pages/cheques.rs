@@ -40,6 +40,7 @@ fn detail(p: &Paiement) -> Markup {
 }
 pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(d): Query<Demande>) -> Resultat {
     let deposes = d.vue == "deposes";
+    let cautions = d.vue == "cautions";
     let attente: Vec<Paiement> = sqlx::query_as(&format!("{PAIEMENT} WHERE r.mode = 'cheque' AND r.etat = 'recu' ORDER BY r.mois, r.id")).fetch_all(&st.db).await?;
     let banque = u.peut(Action::Banque);
     let courant = auj().with_day(1).unwrap_or_else(auj);
@@ -47,10 +48,15 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let onglets = html! {
         h1 { "Chèques" }
         div.seg role="group" aria-label="Chèques" {
-            a href="/cheques" aria-current=[(!deposes).then_some("true")] { "À déposer (" (attente.len()) ")" }
+            a href="/cheques" aria-current=[(!deposes && !cautions).then_some("true")] { "À déposer (" (attente.len()) ")" }
             a href="/cheques?vue=deposes" aria-current=[deposes.then_some("true")] { "Déposés" }
+            a href="/cheques?vue=cautions" aria-current=[cautions.then_some("true")] { "Cautions" }
         }
     };
+    if cautions {
+        let l = super::cautions::toutes(&st).await?;
+        return Ok(cadre.page("Cautions", html! { (onglets) (l) }).into_response());
+    }
     if deposes {
         let l: Vec<Paiement> = sqlx::query_as(&format!("{PAIEMENT} WHERE r.remise_id IN (SELECT id FROM remise ORDER BY id DESC LIMIT 50) ORDER BY r.remise_id DESC, r.id")).fetch_all(&st.db).await?;
         let g = groupes(l, |p| (p.remise_id, p.remis_le));
