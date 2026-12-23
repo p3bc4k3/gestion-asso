@@ -136,7 +136,12 @@ impl<'a> Cadre<'a> {
     }
     pub fn page(self, titre: &str, contenu: Markup) -> Markup {
         let lien = |cle: &str, href: &str, icone: &str, t: &str, classe: &str, a: Action| {
-            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "factures" | "rappels" | "statistiques" | "exports" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
+            // Cinq entrées, les mêmes sur téléphone et ordinateur. Le reste est rangé dans « Plus ».
+            let ici = cle == match self.section {
+                "accueil" | "adherents" | "presences" | "paiements" => self.section,
+                "cheques" | "factures" | "rappels" => "paiements",
+                _ => "plus",
+            };
             html! { @if self.u.peut(a) { a class=(classe) href=(href) aria-current=[ici.then_some("page")] { (ic(icone)) (t) } } }
         };
         html! {
@@ -148,20 +153,10 @@ impl<'a> Cadre<'a> {
                         b { (self.association) }
                         (lien("accueil", "/", "accueil", "Accueil", "", Action::Compte))
                         (lien("adherents", "/adherents", "gens", "Adhérents", "", Action::VoirAdherents))
+                        (lien("paiements", "/paiements", "cheques", "Paiements", "", Action::VoirAdherents))
                         (lien("presences", "/presences", "presences", "Présences", "", Action::Presences))
-                        (lien("cheques", "/cheques", "cheques", "Chèques", "", Action::ModifierAdherents))
-                        (lien("validations", "/validations/licences", "licence", "Licences", "d", Action::ModifierAdherents))
-                        (lien("factures", "/factures", "facture", "Factures", "d", Action::ModifierAdherents))
-                        (lien("rappels", "/rappels", "cloche", "Rappels", "d", Action::ModifierAdherents))
-                        (lien("reinscriptions", "/reinscriptions", "revenir", "Réinscriptions", "d", Action::ModifierAdherents))
-                        (lien("statistiques", "/statistiques", "stats", "Statistiques", "d", Action::VoirAdherents))
-                        (lien("exports", "/exports", "export", "Exports", "d", Action::ModifierAdherents))
-                        (lien("utilisateurs", "/utilisateurs", "cle", "Comptes", "d", Action::Administrer))
-                        (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))
-                        (lien("journal", "/journal", "journal", "Journal", "d", Action::Administrer))
-                        (lien("plus", "/plus", "plus", "Plus", "m", Action::Compte))
+                        (lien("plus", "/plus", "plus", "Plus", "", Action::Compte))
                         div.d.apparence { (choix_theme("menu")) }
-                        a.d.discret href="/securite" { "Sécurité" }
                         form.d.sortie method="post" action="/deconnexion" { button { "Se déconnecter" } }
                     }
                     main { (contenu) }
@@ -213,4 +208,13 @@ pub fn initiales(p: &str, n: &str) -> Markup {
 }
 pub fn date(d: chrono::NaiveDate) -> String {
     d.format("%d/%m/%Y").to_string()
+}
+
+/// Après une action faite depuis une feuille : revenir à la liste d'où l'on vient, sinon à `defaut`.
+pub fn revenir(h: &axum::http::HeaderMap, defaut: &str, m: &str) -> Response {
+    let vient = h.get("hx-current-url").and_then(|v| v.to_str().ok()).and_then(|u| u.split_once("://")).and_then(|(_, u)| u.find('/').map(|i| &u[i..])).unwrap_or("");
+    match vient.split(['?', '#']).next() {
+        Some(p @ ("/paiements" | "/cheques")) => aller(&format!("{p}?m={m}")),
+        _ => aller(&format!("{defaut}{}m={m}", if defaut.contains('?') { "&" } else { "?" })),
+    }
 }

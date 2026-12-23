@@ -1,5 +1,5 @@
 //! Paiements d'une famille : saisie, détail, annulation. Un paiement enregistré ne se modifie pas.
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum_extra::extract::Form;
@@ -8,12 +8,12 @@ use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::adherents::{ADHERENT, Adherent, Contexte, auj, un};
+use super::adherents::{ADHERENT, Adherent, Contexte, auj, inscrits, un};
 use crate::auth::jeton;
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::{centimes, euros, mois, partager, repartir};
-use crate::vues::{a_corriger, aller, champ, choix, date, feuille, ic};
+use crate::metier::{centimes, euros, mois, normaliser, partager, repartir};
+use crate::vues::{Cadre, Msg, a_corriger, champ, choix, date, feuille, ic, revenir};
 use crate::{Etat, journal};
 
 pub const MODES: [(&str, &str); 4] = [("cheque", "Chèque"), ("especes", "Espèces"), ("virement", "Virement"), ("autre", "Autre")];
@@ -64,6 +64,59 @@ impl Paiement {
     }
 }
 
+/// En-tête commun : titre et trois parties, à recevoir, chèques, factures.
+pub fn entete(u: &Utilisateur, ici: &str, bouton: Markup) -> Markup {
+    html! {
+        div.ttl { h1 { "Paiements" } (bouton) }
+        @if u.peut(Action::ModifierAdherents) { div.seg role="group" aria-label="Paiements" { @for (h, k, t) in [("/paiements", "recevoir", "À recevoir"), ("/cheques", "cheques", "Chèques"), ("/factures", "factures", "Factures")] { a href=(h) aria-current=[(ici == k).then_some("true")] { (t) } } } }
+    }
+}
+/// Une ligne par famille qui doit encore quelque chose : toucher la ligne ouvre l'encaissement.
+pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(q): Query<Msg>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    let mut l = inscrits(&st.db, &c).await?;
+    l.retain(|a| a.reste() > 0);
+    l.sort_by_key(|a| (a.cle(), a.id));
+    let mut g: Vec<Vec<&Adherent>> = vec![];
+    for a in &l {
+        match g.iter_mut().find(|x| x[0].famille_id == a.famille_id) {
+            Some(x) => x.push(a),
+            None => g.push(vec![a]),
+        }
+    }
+    let derniers: Vec<Paiement> = sqlx::query_as(&format!("{PAIEMENT} WHERE r.saison_id = $1 ORDER BY r.id DESC LIMIT 10")).bind(c.saison_id).fetch_all(&st.db).await?;
+    let modif = u.peut(Action::ModifierAdherents);
+    let cadre = Cadre::charger(&st, &u, "paiements", q.m).await?;
+    let ligne = |x: &[&Adherent]| {
+        let mut noms: Vec<&str> = vec![];
+        for a in x {
+            if !noms.contains(&a.nom.as_str()) {
+                noms.push(&a.nom);
+            }
+        }
+        let prenoms: Vec<&str> = x.iter().map(|a| a.prenom.as_str()).collect();
+        html! { div { strong { (noms.join(", ")) } small { (prenoms.join(", ")) } } span.num.att { (euros(x.iter().map(|a| a.reste()).sum())) } (ic("suite")) }
+    };
+    let texte = |x: &[&Adherent]| normaliser(&x.iter().map(|a| format!("{} {} {}", a.prenom, a.nom, a.responsable)).collect::<Vec<_>>().join(" "));
+    Ok(cadre.page("Paiements", html! {
+        (entete(&u, "recevoir", html! {}))
+        div.due { div { span.sub { "Reste à recevoir" } span.num { (euros(l.iter().map(|a| a.reste()).sum())) } } @if modif && !l.is_empty() { a.t href="/rappels" { (ic("cloche")) "Envoyer des rappels" } } }
+        label.s { (ic("chercher")) input type="search" data-chercher="#gens" placeholder="Qui paie ? Nom ou prénom" aria-label="Rechercher" autocomplete="off"; }
+        div.g.esp #gens {
+            @for x in &g {
+                @if modif { button.r data-texte=(texte(x)) hx-get={"/adherents/" (x[0].id) "/paiement"} hx-target="#dlg" { (ligne(x)) } }
+                @else { a.r data-texte=(texte(x)) href={"/adherents/" (x[0].id) "?onglet=paiements"} { (ligne(x)) } }
+            }
+            p.empty hidden[!g.is_empty()] { "Tout est réglé" }
+        }
+        @if modif && !g.is_empty() { p.foot { "Touchez une famille pour enregistrer son paiement. Celles qui ont tout réglé n'apparaissent pas." } }
+        @if !derniers.is_empty() {
+            h2 { "Derniers paiements" }
+            div.g { @for p in &derniers { button.r hx-get={"/paiements/" (p.id)} hx-target="#dlg" { div { strong.an[!p.compte()] { (p.pour) } small { (p.mode()) ", le " (date(p.le)) @if !p.compte() { ", " (p.etat()) } } } span.num.an[!p.compte()] { (euros(p.centimes)) } (ic("suite")) } } }
+        }
+    }).into_response())
+}
+
 /// Onglet « Paiements » de la fiche.
 pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx::Result<Markup> {
     let lignes: Vec<(String, i64, String)> = sqlx::query_as("SELECT libelle, centimes, genre FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY genre, id").bind(a.adhesion_id).fetch_all(&st.db).await?;
@@ -97,12 +150,11 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
             @if a.paye > 0 && a.paye != banque { p.foot { "Reçu : " (euros(a.paye)) ", dont " (euros(a.paye - banque)) " en chèques pas encore déposés." } }
             (factures)
             (cautions)
-            h2 { "Montant dû " (c.saison) }
-            div.g {
+            div.g.esp { details { summary { "Détail du montant dû : " (euros(a.du)) }
                 @for (t, m, _) in &lignes { div.r { div { (t) } span.num { (euros(*m)) } } }
                 @if lignes.iter().any(|x| x.2 == "licence") { div.r { div { "Cotisation + licence" br; small { (euros(somme("cotisation"))) " + " (euros(somme("licence"))) } } b.num { (euros(a.du)) } } }
                 @else { div.r { div { strong { "Total" } } b.num { (euros(a.du)) } } }
-            }
+            } }
             @if modif { button.t.esp hx-post={"/adherents/" (a.id) "/recalculer"} hx-target="#dlg" { "Recalculer avec les tarifs actuels" } }
         }
     })
@@ -170,25 +222,29 @@ fn vue(id: i64, l: &[Adherent], s: &Saisie, e: Option<&str>) -> Markup {
         label.amt { span.cache { "Montant en euros" } input #montant name="montant" inputmode="decimal" required value=(s.montant) autocomplete="off" hx-post=(ap) hx-trigger="change" hx-target="#dlg"; span { "€" } }
         p.foot.centre { "Reste à régler : " (euros(reste)) }
         fieldset.seg { legend.cache { "Mode de paiement" } @for (k, t) in MODES { label { input type="radio" name="mode" id={"m-" (k)} value=(k) checked[s.mode == k] hx-post=(ap) hx-trigger="change" hx-target="#dlg"; span { (t) } } } }
-        div.g {
+        @if s.mode == "cheque" {
+            div.g {
+                label.f { span { "Nombre de chèques" } select #nb name="nb" hx-post=(ap) hx-trigger="change" hx-target="#dlg" { @for (v, t) in &nbs { option value=(v) selected[*v == nb.to_string()] { (t) } } } }
+                @for i in 0..nb as usize {
+                    div.f.chq {
+                        @if nb > 1 { span.num { (i + 1) } input name="part" id={"p" (i)} inputmode="decimal" required value=(s.part.get(i).unwrap_or(&vide)) aria-label={"Montant du chèque " (i + 1)} autocomplete="off"; "€" } @else { span { "À déposer en" } }
+                        select name="mois" id={"o" (i)} aria-label={"À déposer en, chèque " (i + 1)} { @for (v, t) in &ms { option value=(v) selected[Some(v) == s.mois.get(i)] { (t) } } }
+                    }
+                }
+            }
+            @if nb > 1 { p.foot { "Montant et mois de dépôt de chaque chèque." } }
+        }
+        // Rempli d'avance ou facultatif : replié pour ne pas gêner.
+        details.plus.g.esp open[s.le != auj().to_string() || !s.banque.is_empty() || s.numero.iter().any(|n| !n.is_empty())] {
+            summary { (if s.mode == "cheque" { "Date, banque et numéros" } else { "Date" }) }
             (champ("le", "Reçu le", &s.le, "date", true))
             @if s.mode == "cheque" {
                 (champ("banque", "Banque", &s.banque, "text", false))
-                label.f { span { "Nombre de chèques" } select #nb name="nb" hx-post=(ap) hx-trigger="change" hx-target="#dlg" { @for (v, t) in &nbs { option value=(v) selected[*v == nb.to_string()] { (t) } } } }
-            }
-        }
-        @if s.mode == "cheque" {
-            @for i in 0..nb as usize {
-                h2 { @if nb > 1 { "Chèque " (i + 1) } @else { "Chèque" } }
-                div.g {
-                    @if nb > 1 { label.f { span { "Montant (€)" } input name="part" id={"p" (i)} inputmode="decimal" required value=(s.part.get(i).unwrap_or(&vide)) autocomplete="off"; } }
-                    label.f { span { "Numéro" } input name="numero" id={"n" (i)} value=(s.numero.get(i).unwrap_or(&vide)) placeholder="Facultatif" autocomplete="off"; }
-                    label.f { span { "À déposer en" } select name="mois" id={"o" (i)} { @for (v, t) in &ms { option value=(v) selected[Some(v) == s.mois.get(i)] { (t) } } } }
-                }
+                @for i in 0..nb as usize { label.f { span { (if nb > 1 { format!("Numéro du chèque {}", i + 1) } else { "Numéro".into() }) } input name="numero" id={"n" (i)} value=(s.numero.get(i).unwrap_or(&vide)) placeholder="Facultatif" autocomplete="off"; } }
             }
         }
         button.p.esp { "Enregistrer " (centimes(&s.montant).map(euros).unwrap_or_default()) }
-        p.foot { "Un paiement enregistré ne se modifie plus. En cas d'erreur, il s'annule avec un motif." }
+        p.foot { "En cas d'erreur, un paiement s'annule avec un motif." }
     })
 }
 
@@ -254,14 +310,14 @@ fn lire(s: &Saisie) -> Result<(NaiveDate, Vec<Ligne>), String> {
     }
     Ok((le, l))
 }
-pub async fn enregistrer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(s): Form<Saisie>) -> Resultat {
+pub async fn enregistrer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, h: HeaderMap, Form(s): Form<Saisie>) -> Resultat {
     let c = Contexte::charger(&st.db).await?;
     let a = un(&st.db, &c, id).await?;
     let mut tx = st.db.begin().await?;
     // Le verrou évite que deux personnes encaissent le même reste.
     sqlx::query("SELECT 1 FROM famille WHERE id = $1 FOR UPDATE").bind(a.famille_id).execute(&mut *tx).await?;
     let l = famille(&mut tx, &c, a.famille_id).await?;
-    let fini = || Ok(aller(&format!("/adherents/{id}?onglet=paiements&m=paye")));
+    let fini = || Ok(revenir(&h, &format!("/adherents/{id}?onglet=paiements"), "paye"));
     let deja: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reglement WHERE envoi = $1)").bind(&s.envoi).fetch_one(&mut *tx).await?;
     if deja {
         return fini();
@@ -352,12 +408,12 @@ pub struct Changement {
     motif: String,
     mois: String,
 }
-/// Page où revenir : la fiche d'une des personnes concernées.
-async fn retour(st: &Etat, id: i64, m: &str) -> Resultat {
+/// Page où revenir : la liste d'où l'on vient, sinon la fiche d'une des personnes concernées.
+async fn retour(st: &Etat, h: &HeaderMap, id: i64, m: &str) -> Resultat {
     let p: i64 = sqlx::query_scalar("SELECT a.personne_id FROM affectation x JOIN adhesion a ON a.id = x.adhesion_id WHERE x.reglement_id = $1 ORDER BY 1 LIMIT 1").bind(id).fetch_one(&st.db).await?;
-    Ok(aller(&format!("/adherents/{p}?onglet=paiements&m={m}")))
+    Ok(revenir(h, &format!("/adherents/{p}?onglet=paiements"), m))
 }
-async fn clore(st: &Etat, u: &Utilisateur, id: i64, f: &Changement, vers: &str, depuis: [&str; 2]) -> Resultat {
+async fn clore(st: &Etat, u: &Utilisateur, h: &HeaderMap, id: i64, f: &Changement, vers: &str, depuis: [&str; 2]) -> Resultat {
     let motif = propre(&f.motif, 200);
     let p = lire_un(st, id).await?;
     if motif.is_empty() {
@@ -373,15 +429,15 @@ async fn clore(st: &Etat, u: &Utilisateur, id: i64, f: &Changement, vers: &str, 
     sqlx::query("UPDATE reglement SET etat = $1, motif = $2, clos_le = now(), clos_par = $3 WHERE id = $4").bind(vers).bind(&motif).bind(u.id).bind(id).execute(&mut *tx).await?;
     journal::ecrire(&mut tx, Some(u.id), vers, "paiement", Some(id), json!({"texte": format!("{} de {}, motif : {motif}", p.mode(), euros(p.centimes)), "centimes": p.centimes, "depuis": etat})).await?;
     tx.commit().await?;
-    retour(st, id, vers).await
+    retour(st, h, id, vers).await
 }
-pub async fn annuler(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(f): Form<Changement>) -> Resultat {
-    clore(&st, &u, id, &f, "annule", ["valide", "recu"]).await
+pub async fn annuler(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, h: HeaderMap, Form(f): Form<Changement>) -> Resultat {
+    clore(&st, &u, &h, id, &f, "annule", ["valide", "recu"]).await
 }
-pub async fn rejeter(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(f): Form<Changement>) -> Resultat {
-    clore(&st, &u, id, &f, "rejete", ["remis", "encaisse"]).await
+pub async fn rejeter(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, h: HeaderMap, Form(f): Form<Changement>) -> Resultat {
+    clore(&st, &u, &h, id, &f, "rejete", ["remis", "encaisse"]).await
 }
-pub async fn changer_mois(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(f): Form<Changement>) -> Resultat {
+pub async fn changer_mois(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, h: HeaderMap, Form(f): Form<Changement>) -> Resultat {
     let p = lire_un(&st, id).await?;
     let Some(m) = f.mois.parse::<NaiveDate>().ok().filter(|m| mois_possibles().contains(m)) else {
         return Ok(a_corriger(vue_detail(&st, &u, &p, Some("Choisissez un mois.")).await?));
@@ -395,5 +451,5 @@ pub async fn changer_mois(State(st): State<Etat>, Extension(u): Extension<Utilis
     sqlx::query("UPDATE reglement SET mois = $1 WHERE id = $2").bind(m).bind(id).execute(&mut *tx).await?;
     journal::ecrire(&mut tx, Some(u.id), "modification", "paiement", Some(id), json!({"mois": [mois(avant), mois(m)]})).await?;
     tx.commit().await?;
-    retour(&st, id, "mois").await
+    retour(&st, &h, id, "mois").await
 }

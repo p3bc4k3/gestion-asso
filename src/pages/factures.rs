@@ -162,7 +162,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let lien = |e: &str| format!("/factures?{}", serde_html_form::to_string([("q", d.q.as_str()), ("etat", e)]).unwrap_or_default());
     let cadre = Cadre::charger(&st, &u, "factures", d.m.clone()).await?;
     Ok(cadre.page("Factures", html! {
-        div.ttl { h1 { "Factures" } button.rd2 hx-get="/factures/nouvelle" hx-target="#dlg" aria-label="Nouvelle facture" { (ic("ajouter")) } }
+        (super::paiements::entete(&u, "factures", html! { button.rd2 hx-get="/factures/nouvelle" hx-target="#dlg" aria-label="Nouvelle facture" { (ic("ajouter")) } }))
         form.esp action="/factures" hx-get="/factures" hx-trigger="input changed delay:250ms from:#q, submit" hx-select="#liste" hx-target="#liste" hx-swap="outerHTML" {
             @if !d.etat.is_empty() { input type="hidden" name="etat" value=(d.etat); }
             label.s { (ic("chercher")) input #q name="q" type="search" value=(d.q) placeholder="Nom, prénom ou numéro" aria-label="Rechercher une facture" autocomplete="off"; }

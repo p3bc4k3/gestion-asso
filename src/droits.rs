@@ -115,6 +115,7 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
     ("GET", "/adherents/{id}/paiement", Action::ModifierAdherents),
     ("POST", "/adherents/{id}/paiement", Action::ModifierAdherents),
     ("POST", "/adherents/{id}/paiement/apercu", Action::ModifierAdherents),
+    ("GET", "/paiements", Action::VoirAdherents),
     ("GET", "/paiements/{id}", Action::VoirAdherents),
     ("POST", "/paiements/{id}/annuler", Action::ModifierAdherents),
     ("POST", "/paiements/{id}/mois", Action::ModifierAdherents),

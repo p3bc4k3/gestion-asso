@@ -74,6 +74,7 @@ pub fn application(st: Etat) -> Router {
         .route("/adherents/{id}/recalculer", post(saisie::recalculer_un))
         .route("/adherents/{id}/paiement", get(paiements::nouveau).post(paiements::enregistrer))
         .route("/adherents/{id}/paiement/apercu", post(paiements::apercu))
+        .route("/paiements", get(paiements::liste))
         .route("/paiements/{id}", get(paiements::detail))
         .route("/paiements/{id}/annuler", post(paiements::annuler))
         .route("/paiements/{id}/mois", post(paiements::changer_mois))

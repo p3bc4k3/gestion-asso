@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::adherents::auj;
-use super::paiements::{PAIEMENT, Paiement};
+use super::paiements::{PAIEMENT, Paiement, entete};
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::{Erreur, Resultat};
 use crate::metier::{euros, mois, normaliser};
@@ -46,8 +46,8 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let courant = auj().with_day(1).unwrap_or_else(auj);
     let cadre = Cadre::charger(&st, &u, "cheques", d.m).await?;
     let onglets = html! {
-        h1 { "Chèques" }
-        div.seg role="group" aria-label="Chèques" {
+        (entete(&u, "cheques", html! {}))
+        div.cs role="group" aria-label="Chèques" {
             a href="/cheques" aria-current=[(!deposes && !cautions).then_some("true")] { "À déposer (" (attente.len()) ")" }
             a href="/cheques?vue=deposes" aria-current=[deposes.then_some("true")] { "Déposés" }
             a href="/cheques?vue=cautions" aria-current=[cautions.then_some("true")] { "Cautions" }

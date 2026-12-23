@@ -329,6 +329,7 @@ fn ligne(a: &Adherent, c: &Contexte, modif: bool) -> Markup {
                 dt { "Certificat" } dd { (etat_validation(a, "documents", modif)) }
             }
             div.qa {
+                @if modif && a.reste() > 0 { button hx-get={"/adherents/" (a.id) "/paiement"} hx-target="#dlg" { (ic("cheques")) "Encaisser" } }
                 @if !a.contact().is_empty() { a href={"tel:" (a.contact().replace(' ', ""))} { (ic("tel")) "Appeler" } }
                 a href={"/adherents/" (a.id)} { (ic("fiche")) "Fiche" }
                 @if modif { button hx-get={"/adherents/" (a.id) "/modifier"} hx-target="#dlg" { (ic("crayon")) "Modifier" } }

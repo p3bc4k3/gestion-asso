@@ -39,7 +39,7 @@ pub async fn accueil(State(st): State<Etat>, Extension(u): Extension<Utilisateur
             h2 { "À faire" }
             div.g {
                 (ligne("/adherents?dossier=incomplet", "Dossiers à compléter", "Paiement, certificat ou règlement manquant", n(&|a| !a.complet())))
-                (ligne("/adherents?paiement=reste", "Paiements à recevoir", &format!("Reste {}", euros(l.iter().map(|a| a.reste().max(0)).sum())), n(&|a| a.reste() > 0)))
+                (ligne("/paiements", "Paiements à recevoir", &format!("Reste {}", euros(l.iter().map(|a| a.reste().max(0)).sum())), n(&|a| a.reste() > 0)))
                 @if modif {
                     (ligne("/cheques", "Chèques à déposer", &format!("Prévus ce mois-ci ou avant, {}", euros(cheques.1)), cheques.0 as usize))
                     (ligne("/validations/licences", "Licences à valider", if c.federations.is_empty() { "Pour la saison" } else { "Par fédération" }, n(&|a| a.licence.is_none())))
@@ -61,12 +61,19 @@ pub async fn plus(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) 
     let cadre = Cadre::charger(&st, &u, "plus", None).await?;
     Ok(cadre.page("Plus", html! {
         h1 { "Plus" }
-        div.g.esp {
-            @for (h, i, t, a) in [("/factures", "facture", "Factures", Action::ModifierAdherents), ("/rappels", "cloche", "Rappels", Action::ModifierAdherents), ("/validations/licences", "licence", "Licences et certificats", Action::ModifierAdherents), ("/reinscriptions", "revenir", "Réinscriptions", Action::ModifierAdherents), ("/statistiques", "stats", "Statistiques", Action::VoirAdherents), ("/exports", "export", "Exports", Action::ModifierAdherents), ("/utilisateurs", "cle", "Comptes", Action::Administrer), ("/reglages", "reglages", "Réglages", Action::Administrer), ("/journal", "journal", "Journal", Action::Administrer)] {
-                @if u.peut(a) { a.r href=(h) { span.bl { (ic(i)) } div { strong { (t) } } (ic("suite")) } }
+        @for (titre, l) in [
+            ("Le club", &[("/validations/licences", "licence", "Licences et certificats", "Valider ce qui est reçu", Action::ModifierAdherents), ("/rappels", "cloche", "Rappels", "Paiement ou certificat manquant", Action::ModifierAdherents), ("/reinscriptions", "revenir", "Réinscriptions", "Reprendre les anciens adhérents", Action::ModifierAdherents), ("/statistiques", "stats", "Statistiques", "Graphiques et PDF", Action::VoirAdherents), ("/exports", "export", "Exports", "Tableur ou PDF", Action::ModifierAdherents)][..]),
+            ("Administration", &[("/reglages", "reglages", "Réglages", "Tarifs, factures, planning, saison", Action::Administrer), ("/utilisateurs", "cle", "Comptes", "Qui peut se connecter, et avec quels droits", Action::Administrer), ("/journal", "journal", "Journal", "Qui a fait quoi", Action::Administrer)][..]),
+        ] {
+            @if l.iter().any(|x| u.peut(x.4)) {
+                h2 { (titre) }
+                div.g { @for (h, i, t, d, a) in l { @if u.peut(*a) { a.r href=(h) { span.bl { (ic(i)) } div { strong { (t) } small { (d) } } (ic("suite")) } } } }
             }
-            a.r href="/securite" { span.bl { (ic("cle")) } div { strong { "Sécurité" } small { "Double authentification" } } (ic("suite")) }
+        }
+        h2 { "Mon compte" }
+        div.g {
             div.r { div { strong { (u.nom) } small { (u.email) ", " (u.role.libelle()) } } }
+            a.r href="/securite" { span.bl { (ic("cle")) } div { strong { "Sécurité" } small { "Double authentification" } } (ic("suite")) }
         }
         h2 { "Apparence" }
         (choix_theme("plus"))

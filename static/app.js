@@ -19,9 +19,12 @@ if (document.querySelector('#toast.on')) {
   history.replaceState(null, '', u);
 }
 
+// « Date, banque et numéros » reste ouvert quand la feuille se redessine.
+document.addEventListener('htmx:beforeSwap', e => { if (e.detail.target.id === 'dlg') dlg().dataset.plus = dlg().open && dlg().querySelector('details.plus')?.open ? '1' : ''; });
 // Une feuille chargée dans la boîte de dialogue s'ouvre toute seule.
 document.addEventListener('htmx:afterSwap', e => {
   if (e.detail.target.id === 'dlg' && dlg().innerHTML.trim() && !dlg().open) dlg().showModal();
+  if (e.detail.target.id === 'dlg' && dlg().dataset.plus) dlg().querySelector('details.plus')?.setAttribute('open', '');
   if (e.detail.target.id === 'dlg') dlg().querySelector('[role=alert]')?.scrollIntoView({ block: 'center' });
 });
 document.addEventListener('htmx:responseError', e => dire(e.detail.xhr.status === 403 ? 'Votre compte ne permet pas cette action' : 'Une erreur est survenue. Rien n\'a été enregistré.'));

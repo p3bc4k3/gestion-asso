@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.8, à essayer avec des données fictives.**
+> **Version 0.9, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 

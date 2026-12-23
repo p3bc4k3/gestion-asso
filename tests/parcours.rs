@@ -954,3 +954,26 @@ async fn fichier_de_configuration(_: PgPoolOptions, o: PgConnectOptions) {
     let vu = n.get(&format!("/factures/nouvelle?personne={}", personne(&db, "Karim").await)).await.corps;
     assert!(vu.contains("BENALI Karim") && vu.contains("180,00\u{a0}€") && !vu.contains("Réduction") && !vu.contains("Licence") && vu.contains("-0015"));
 }
+
+#[sqlx::test]
+async fn encaisser_depuis_la_liste(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    // Une ligne par famille, avec le reste de toute la famille.
+    let vu = n.get("/paiements").await.corps;
+    assert_eq!(vu.matches(">Roux<").count(), 1);
+    assert!(vu.contains("Lina, Adam") || vu.contains("Adam, Lina"));
+    assert!(vu.contains("Derniers paiements") && vu.contains("/paiement\"") && !vu.contains("Karim, "));
+    // Le menu tient en cinq entrées, même pour l'administrateur.
+    let menu = vu.split("<nav").nth(1).unwrap().split("</nav>").next().unwrap();
+    assert_eq!(menu.matches("<a ").count(), 5);
+    // En lecture seule : aucune saisie possible. Un professeur n'y entre pas.
+    let lecture = n.comme(compte(&n.db, Role::Lecture, false).await).await.get("/paiements").await;
+    assert!(lecture.code == StatusCode::OK && !lecture.corps.contains("/paiement\"") && !lecture.corps.contains("href=\"/factures\""));
+    let prof = n.comme(compte(&n.db, Role::Professeur, false).await).await;
+    assert_eq!(prof.get("/paiements").await.code, StatusCode::FORBIDDEN);
+    // Tout ce qui a quitté le menu reste accessible depuis « Plus ».
+    let plus = n.get("/plus").await.corps;
+    for u in ["/validations/licences", "/rappels", "/reinscriptions", "/statistiques", "/exports", "/reglages", "/utilisateurs", "/journal", "/securite"] {
+        assert!(plus.contains(&format!("href=\"{u}\"")), "{u}");
+    }
+}
