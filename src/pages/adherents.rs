@@ -207,7 +207,7 @@ impl Filtre {
         [("q", &self.q), ("cours", &self.cours), ("categorie", &self.categorie), ("lieu", &self.lieu), ("licence", &self.licence), ("dossier", &self.dossier), ("paiement", &self.paiement), ("tri", &self.tri), ("inverse", &self.inverse)]
     }
     fn actifs(&self) -> usize {
-        [&self.categorie, &self.lieu, &self.licence, &self.dossier, &self.paiement].iter().filter(|x| !x.is_empty()).count()
+        [&self.categorie, &self.licence, &self.dossier, &self.paiement].iter().filter(|x| !x.is_empty()).count()
     }
     pub fn garde(&self, a: &Adherent, c: &Contexte) -> bool {
         let cat = c.categorie(a.naissance);
@@ -286,12 +286,10 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
             @for (k, v) in f.paires() { @if k != "q" && !v.is_empty() { input type="hidden" name=(k) value=(v); } }
             label.s { (ic("chercher")) input #q name="q" type="search" value=(f.q) placeholder="Nom ou prénom" aria-label="Rechercher un adhérent" autocomplete="off"; }
         }
-        div.cs role="group" aria-label="Cours" {
-            a href=(f.lien(|x| x.cours.clear())) aria-current=[f.cours.is_empty().then_some("true")] { "Tous" }
-            @for k in c.cours() { a href=(f.lien(|x| x.cours = k.into())) aria-current=[(f.cours == k).then_some("true")] { (k) } }
-        }
+        (puces("Cours", &f.cours, c.cours().into_iter().map(String::from), |k| f.lien(|x| x.cours = k.into())))
+        (puces("Lieu", &f.lieu, c.lieux.iter().map(|k| k.1.clone()), |k| f.lien(|x| x.lieu = k.into())))
         div #liste {
-            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.lieu.clear(); x.licence.clear(); x.dossier.clear(); x.paiement.clear(); })) { "Effacer les filtres" } } @if modif && !l.is_empty() { a.t href=(ici.replacen("/adherents", "/exports", 1)) { "Exporter" } } }
+            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.licence.clear(); x.dossier.clear(); x.paiement.clear(); })) { "Effacer les filtres" } } @if modif && !l.is_empty() { a.t href=(ici.replacen("/adherents", "/exports", 1)) { "Exporter" } } }
             @if l.is_empty() { div.g { p.empty { "Aucun adhérent trouvé" } } }
             @for (t, g) in &groupes {
                 @if let Some(t) = t { div.gh { (t) span { (g.len()) } } }
@@ -301,6 +299,14 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     }).into_response())
 }
 
+/// Rangée de choix rapides : « Tous », puis un bouton par valeur. Rien s'il n'y a qu'un choix.
+pub fn puces(titre: &str, choisi: &str, valeurs: impl Iterator<Item = String>, lien: impl Fn(&str) -> String) -> Markup {
+    let v: Vec<String> = valeurs.collect();
+    html! { @if v.len() > 1 || !choisi.is_empty() { div.cs role="group" aria-label=(titre) {
+        a href=(lien("")) aria-current=[choisi.is_empty().then_some("true")] { (if titre == "Lieu" { "Tous les lieux" } else { "Tous" }) }
+        @for k in &v { a href=(lien(k)) aria-current=[(choisi == k).then_some("true")] { (k) } }
+    } } }
+}
 fn ligne(a: &Adherent, c: &Contexte, modif: bool) -> Markup {
     let kv = |k: &str, v: &str| html! { @if !v.trim().is_empty() { dt { (k) } dd { (v) } } };
     html! {
@@ -363,14 +369,12 @@ pub async fn filtres(State(st): State<Etat>, Query(f): Query<Filtre>) -> Resulta
     let c = Contexte::charger(&st.db).await?;
     let o = |v: Vec<(&str, &str)>| -> Vec<(String, String)> { std::iter::once(("", "Tous")).chain(v).map(|(a, b)| (a.into(), b.into())).collect() };
     let cats: Vec<(&str, &str)> = c.categories.iter().map(|k| (k.nom.as_str(), k.nom.as_str())).collect();
-    let lieux: Vec<(&str, &str)> = c.lieux.iter().map(|k| (k.1.as_str(), k.1.as_str())).collect();
     Ok(html! {
         form #fm action="/adherents" {
             div.hd { button.t type="button" data-fermer="" { "Annuler" } strong #dt { "Filtrer" } span {} }
-            @for (k, v) in f.paires() { @if ["q", "cours", "tri", "inverse"].contains(&k) && !v.is_empty() { input type="hidden" name=(k) value=(v); } }
+            @for (k, v) in f.paires() { @if ["q", "cours", "lieu", "tri", "inverse"].contains(&k) && !v.is_empty() { input type="hidden" name=(k) value=(v); } }
             div.g {
                 (choix("categorie", "Catégorie", &f.categorie, &o(cats)))
-                (choix("lieu", "Lieu", &f.lieu, &o(lieux)))
                 (choix("paiement", "Paiement", &f.paiement, &o(vec![("regle", "Réglé"), ("reste", "Reste à régler")])))
                 (choix("licence", "Licence", &f.licence, &o(vec![("oui", "Validée"), ("non", "À valider")])))
                 (choix("dossier", "Dossier", &f.dossier, &o(vec![("complet", "Complet"), ("incomplet", "À compléter")])))

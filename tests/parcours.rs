@@ -736,8 +736,6 @@ async fn cautions_separees(_: PgPoolOptions, o: PgConnectOptions) {
 #[sqlx::test]
 async fn statistiques_et_exports(_: PgPoolOptions, o: PgConnectOptions) {
     let n = pret(o).await;
-    let vu = n.get("/statistiques").await.corps;
-    assert!(vu.contains("<b>12</b>") && vu.contains("Aucun appel enregistré"));
     sqlx::query("UPDATE personne SET nom = '=cmd|x' WHERE prenom = 'Karim'").execute(&n.db).await.unwrap();
     let r = n.post("/exports", &[("format", "csv"), ("colonne", "nom"), ("colonne", "prenom"), ("colonne", "reste"), ("cours", "Ados & Adultes")]).await;
     let l: Vec<&str> = r.corps.trim_start_matches('\u{feff}').lines().collect();
@@ -828,4 +826,51 @@ async fn sauvegarde_en_panne_signalee(o: PgPoolOptions, c: PgConnectOptions) {
     assert!(n.get("/").await.corps.contains("Copie sur le NAS"));
     let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
     assert!(!saisie.get("/").await.corps.contains("Sauvegarde à vérifier"));
+}
+
+#[sqlx::test]
+async fn statistiques_a_composer(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let blocs = async |u: &str| n.get(u).await.corps.matches("section class=\"graphe\"").count();
+    assert_eq!(blocs("/statistiques").await, 8);
+    let vu = n.get("/statistiques").await.corps;
+    assert!(vu.contains("<b>12</b>") && vu.contains("Adhérents par cours, détail par sexe") && vu.contains("Milo Faure"), "Milo ne vient plus");
+    // Les filtres portent sur tout : nombres, graphiques et liste.
+    let vu = n.get("/statistiques?lieu=Dojo+Nord&cours=Enfants").await.corps;
+    assert!(vu.contains("<b>2</b>") && !vu.contains("Milo Faure"));
+    let vide = n.get("/statistiques?lieu=Ailleurs").await;
+    assert!(vide.code == StatusCode::OK && vide.corps.contains("Rien à montrer"));
+    // Somme des mois = montant reçu ; somme des modes aussi.
+    let recu: i64 = nombre(&n.db, "SELECT sum(x.centimes)::bigint FROM affectation x JOIN reglement r ON r.id = x.reglement_id WHERE r.etat NOT IN ('annule', 'rejete')").await;
+    let total = |c: &str| -> i64 { c.split("<tbody>").nth(1).unwrap().split("</tbody>").next().unwrap().split("<tr>").skip(1).map(|l| l.rsplit("<td>").next().unwrap().chars().filter(|x| x.is_ascii_digit()).collect::<String>().parse::<i64>().unwrap() * 100).sum() };
+    for gr in ["mois", "mode", "cours", "lieu"] {
+        let c = n.get(&format!("/statistiques/graphique?mesure=paye&groupe={gr}&forme=colonnes")).await.corps;
+        assert_eq!(total(&c), recu, "{gr}");
+    }
+    // Ajouter, déplacer, modifier, retirer, revenir au départ.
+    let r = n.post("/statistiques/graphique", &[("mesure", "du"), ("groupe", "lieu"), ("detail", "cours"), ("forme", "colonnes"), ("lieu", "Dojo Nord")]).await;
+    assert_eq!(r.vers, "/statistiques?lieu=Dojo+Nord");
+    let titres = async || -> Vec<String> { n.get("/statistiques").await.corps.split("<header><h2>").skip(1).map(|x| x.split('<').next().unwrap().to_string()).collect() };
+    assert_eq!(titres().await[8], "Montant dû par lieu, détail par cours");
+    n.post("/statistiques/ordre", &[("i", "8"), ("action", "monter")]).await;
+    assert_eq!(titres().await[7], "Montant dû par lieu, détail par cours");
+    n.post("/statistiques/graphique", &[("i", "7"), ("mesure", "presences"), ("groupe", "mode"), ("forme", "parts")]).await;
+    assert_eq!(titres().await[7], "Moyenne de présents par créneau");
+    n.post("/statistiques/ordre", &[("i", "7"), ("action", "retirer")]).await;
+    n.post("/statistiques/ordre", &[("i", "99"), ("action", "retirer")]).await;
+    assert_eq!(titres().await.len(), 8);
+    // Chacun ses graphiques, même en lecture seule. Un professeur n'y a pas accès.
+    let lecture = n.comme(compte(&n.db, Role::Lecture, false).await).await;
+    lecture.post("/statistiques/ordre", &[("i", "0"), ("action", "retirer")]).await;
+    assert_eq!((lecture.get("/statistiques").await.corps.matches("section class=\"graphe\"").count(), titres().await.len()), (7, 8));
+    assert_eq!(lecture.post("/statistiques/ordre", &[("action", "depart")]).await.vers, "/statistiques");
+    for _ in 0..15 {
+        lecture.post("/statistiques/graphique", &[("mesure", "adherents")]).await;
+    }
+    assert_eq!(lecture.get("/statistiques").await.corps.matches("section class=\"graphe\"").count(), 20);
+    // PDF : une page au moins, avec les filtres, et noté au journal.
+    for u in ["/statistiques/pdf", "/statistiques/pdf?lieu=Ailleurs", "/statistiques/pdf?cours=Enfants&saison=1"] {
+        assert!(n.get(u).await.corps.starts_with("%PDF"), "{u}");
+    }
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE objet = 'statistiques'").await, 3);
 }

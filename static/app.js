@@ -71,3 +71,21 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') for (const m
 // Des cases peuvent être déjà cochées à l'ouverture, ou restaurées au retour sur la page.
 compter();
 addEventListener('pageshow', compter);
+
+// Détail d'un graphique au survol, au toucher ou au clavier.
+function montrer(e) {
+  const b = document.getElementById('bulle'), c = e.target.closest?.('[data-bulle]');
+  if (!b) return;
+  // Une boîte de dialogue ouverte passe devant tout : la bulle doit être dedans.
+  const hote = c?.closest('dialog') || document.querySelector('.stats');
+  if (b.parentNode !== hote) hote.append(b);
+  b.hidden = !c;
+  if (!c) return;
+  b.textContent = c.dataset.bulle;
+  const r = c.getBoundingClientRect(), l = b.offsetWidth, h = b.offsetHeight;
+  const x = e.clientX ?? r.left + r.width / 2, y = c.classList.contains('vise') ? r.top : Math.min(r.top, e.clientY ?? r.top);
+  b.style.left = Math.max(8, Math.min(innerWidth - l - 8, x - l / 2)) + 'px';
+  b.style.top = (y - h - 10 > 8 ? y - h - 10 : r.bottom + 10) + 'px';
+}
+for (const t of ['pointermove', 'pointerdown', 'focusin']) document.addEventListener(t, montrer);
+document.addEventListener('scroll', () => { const b = document.getElementById('bulle'); if (b) b.hidden = true; }, true);

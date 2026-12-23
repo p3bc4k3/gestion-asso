@@ -70,7 +70,7 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
         let (adh, fam, du): (i64, i64, i64) = sqlx::query_as("SELECT a.id, p.famille_id, (SELECT sum(centimes)::bigint FROM adhesion_ligne WHERE adhesion_id = a.id) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $1 AND a.saison_id = $2").bind(prenom).bind(saison).fetch_one(&mut *tx).await?;
         let m = if m == 0 { du } else { m };
         let cheque = mode == "cheque";
-        let r: i64 = sqlx::query_scalar("INSERT INTO reglement (famille_id, saison_id, mode, centimes, le, numero, mois, etat, auteur_id, envoi, rang) VALUES ($1,$2,$3,$4, current_date - 30, $5, CASE WHEN $6 THEN (date_trunc('month', current_date) + make_interval(months => $7))::date END, $8, (SELECT min(id) FROM utilisateur), 'demo', $9) RETURNING id")
+        let r: i64 = sqlx::query_scalar("INSERT INTO reglement (famille_id, saison_id, mode, centimes, le, numero, mois, etat, auteur_id, envoi, rang) VALUES ($1,$2,$3,$4, current_date - (15 + 13 * $9), $5, CASE WHEN $6 THEN (date_trunc('month', current_date) + make_interval(months => $7))::date END, $8, (SELECT min(id) FROM utilisateur), 'demo', $9) RETURNING id")
             .bind(fam).bind(saison).bind(mode).bind(m).bind(if cheque { format!("00012{rang:02}") } else { String::new() }).bind(cheque).bind(dans).bind(if cheque { "recu" } else { "valide" }).bind(rang as i32).fetch_one(&mut *tx).await?;
         sqlx::query("INSERT INTO affectation (reglement_id, adhesion_id, centimes) VALUES ($1,$2,$3)").bind(r).bind(adh).bind(m).execute(&mut *tx).await?;
     }
@@ -78,6 +78,11 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
         sqlx::query("INSERT INTO caution (adhesion_id, mode, centimes, le, mois, auteur_id, envoi) SELECT a.id, 'cheque', $1, current_date - 30, (date_trunc('month', current_date) + make_interval(months => $2))::date, (SELECT min(id) FROM utilisateur), $3 FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $4 AND a.saison_id = $5")
             .bind(m).bind(dans).bind(format!("demo-{i}")).bind(prenom).bind(saison).execute(&mut *tx).await?;
     }
+    // Six semaines d'appels, avec une assiduité différente d'une personne à l'autre.
+    sqlx::query("INSERT INTO seance (creneau_id, le) SELECT k.id, d::date FROM creneau k, generate_series(current_date - 42, current_date - 1, interval '1 day') d WHERE extract(isodow FROM d) = k.jour").execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO presence (seance_id, personne_id, auteur_id) SELECT s.id, p.id, (SELECT min(id) FROM utilisateur) FROM seance s JOIN creneau k ON k.id = s.creneau_id JOIN saison an ON an.id = $1
+        JOIN adhesion a ON a.saison_id = an.id JOIN personne p ON p.id = a.personne_id JOIN categorie c ON an.annee - extract(year FROM p.naissance) BETWEEN c.age_min AND c.age_max
+        WHERE c.cours = k.cours AND (a.lieu_id = k.lieu_id OR p.id % 3 = 0) AND (s.id * 7 + p.id * 5) % 10 < 7 AND p.prenom <> 'Milo'").bind(saison).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.5, à essayer avec des données fictives.**
+> **Version 0.6, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 
@@ -55,6 +55,7 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 ### Copie chiffrée sur un NAS
 
 1. Sur le NAS, créer un partage et un compte réservés à cet usage. Activer les instantanés ou la corbeille du partage si le NAS le permet.
+   Sur un Synology : *Panneau de configuration > Dossier partagé > Créer* (corbeille activée), puis *Utilisateur et groupe > Créer* avec lecture/écriture sur ce seul dossier, enfin *Services de fichiers > SMB > Activer*. Dans `COPIE_NAS`, mettre l'adresse IP du NAS plutôt que son nom, qu'un conteneur ne sait en général pas retrouver ; la réserver dans la box pour qu'elle ne change pas.
 2. Créer la paire de clés :
    ```bash
    docker compose build sauvegarde

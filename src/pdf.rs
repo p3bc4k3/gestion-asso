@@ -65,10 +65,12 @@ fn couper(t: &str, corps: f32, max: f32) -> Vec<String> {
 pub struct Document {
     pages: Vec<Content>,
     pub y: f32,
+    /// Répété en bas de chaque page. Vide : seulement le numéro, s'il y a plusieurs pages.
+    pub pied: String,
 }
 impl Default for Document {
     fn default() -> Self {
-        Document { pages: vec![Content::new()], y: HAUT }
+        Document { pages: vec![Content::new()], y: HAUT, pied: String::new() }
     }
 }
 impl Document {
@@ -113,6 +115,62 @@ impl Document {
         c.move_to(GAUCHE, y);
         c.line_to(DROITE, y);
         c.stroke();
+    }
+    pub fn largeur(&self, t: &str, corps: f32) -> f32 {
+        largeur(t, corps)
+    }
+    pub fn lignes(&self, t: &str, corps: f32, max: f32) -> Vec<String> {
+        couper(t, corps, max)
+    }
+    /// Raccourcit avec « … » ce qui ne tient pas.
+    pub fn couper_a(&self, t: &str, corps: f32, max: f32) -> String {
+        if largeur(t, corps) <= max {
+            return t.to_string();
+        }
+        let mut c: Vec<char> = t.chars().collect();
+        while !c.is_empty() && largeur(&c.iter().collect::<String>(), corps) + corps > max {
+            c.pop();
+        }
+        c.into_iter().collect::<String>() + "…"
+    }
+    pub fn nouvelle_page(&mut self) {
+        self.pages.push(Content::new());
+        self.y = HAUT;
+    }
+    // Dessins à une place précise, sans déplacer le curseur.
+    pub fn texte(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3]) {
+        self.page().save_state().set_fill_rgb(c[0], c[1], c[2]);
+        let avant = std::mem::replace(&mut self.y, y);
+        self.ecrire(x, t, corps, gras);
+        self.y = avant;
+        self.page().restore_state();
+    }
+    pub fn texte_droite(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3]) {
+        self.texte(x - largeur(t, corps), y, t, corps, gras, c);
+    }
+    pub fn texte_centre(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3]) {
+        self.texte(x - largeur(t, corps) / 2.0, y, t, corps, gras, c);
+    }
+    pub fn rectangle(&mut self, x: f32, y: f32, l: f32, h: f32, c: [f32; 3]) {
+        self.page().save_state().set_fill_rgb(c[0], c[1], c[2]).rect(x, y, l, h).fill_nonzero().restore_state();
+    }
+    pub fn ligne(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, e: f32, c: [f32; 3]) {
+        self.chemin(&[(x1, y1), (x2, y2)], e, c);
+    }
+    pub fn chemin(&mut self, p: &[(f32, f32)], e: f32, c: [f32; 3]) {
+        let g = self.page();
+        g.save_state().set_stroke_rgb(c[0], c[1], c[2]).set_line_width(e).set_line_join(pdf_writer::types::LineJoinStyle::RoundJoin);
+        for (i, (x, y)) in p.iter().enumerate() {
+            if i == 0 { g.move_to(*x, *y) } else { g.line_to(*x, *y) };
+        }
+        g.stroke().restore_state();
+    }
+    pub fn disque(&mut self, x: f32, y: f32, r: f32, c: [f32; 3]) {
+        let k = r * 0.5523;
+        self.page().save_state().set_fill_rgb(c[0], c[1], c[2]).move_to(x + r, y)
+            .cubic_to(x + r, y + k, x + k, y + r, x, y + r).cubic_to(x - k, y + r, x - r, y + k, x - r, y)
+            .cubic_to(x - r, y - k, x - k, y - r, x, y - r).cubic_to(x + k, y - r, x + r, y - k, x + r, y)
+            .fill_nonzero().restore_state();
     }
     /// Tableau sur autant de pages qu'il faut. Un texte trop long est raccourci avec « … ».
     pub fn tableau(&mut self, titre: &str, titres: &[&str], lignes: &[Vec<String>]) {
@@ -172,11 +230,19 @@ impl Document {
         }
         pdf.document_info(r(5)).title(pdf_writer::TextStr(titre));
         for (i, mut c) in self.pages.into_iter().enumerate() {
+            if !self.pied.is_empty() {
+                c.begin_text();
+                c.set_font(Name(b"N"), 8.0);
+                c.next_line(GAUCHE, 40.0);
+                c.show(Str(&coder(&self.pied)));
+                c.end_text();
+            }
             if n > 1 {
                 c.begin_text();
                 c.set_font(Name(b"N"), 9.0);
-                c.next_line(500.0, 40.0);
-                c.show(Str(format!("{} / {n}", i + 1).as_bytes()));
+                let page = format!("{} / {n}", i + 1);
+                c.next_line(DROITE - largeur(&page, 9.0), 40.0);
+                c.show(Str(page.as_bytes()));
                 c.end_text();
             }
             let mut p = pdf.page(r(10 + 2 * i));

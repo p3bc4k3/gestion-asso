@@ -4,75 +4,240 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use axum_extra::extract::{Form, Query};
 use maud::{Markup, html};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::types::Json;
 
-use super::adherents::{Adherent, Contexte, Filtre, auj, inscrits};
-use super::paiements::MODES;
-use super::presences::planning;
+use super::adherents::{Adherent, Contexte, Filtre, auj, inscrits, puces};
 use crate::droits::Utilisateur;
 use crate::erreurs::Resultat;
-use crate::metier::{JOURS, age, euros};
-use crate::pdf::Document;
-use crate::vues::{Cadre, date};
+use crate::graphiques::{Donnees, Graphique, MESURES, Rendu, Saison, Seance, Versement, calculer, depart, dessiner, hauteur, imprimer};
+use crate::metier::{age, euros};
+use crate::pdf::{DROITE, Document, GAUCHE};
+use crate::vues::{Cadre, a_corriger, aller, date, feuille, ic};
 use crate::{Etat, journal};
 
-fn barre(titre: &str, texte: &str, part: i64, total: i64) -> Markup {
-    html! { div.b { p { span { (titre) } span.num { (texte) } } progress max=(total.max(1)) value=(part.clamp(0, total.max(1))) aria-label=(titre) {} } }
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct Vue {
+    saison: String,
+    lieu: String,
+    cours: String,
+    #[serde(skip_serializing)]
+    m: Option<String>,
 }
-fn pourcent(a: i64, b: i64) -> String {
-    if b > 0 { format!("{} %", (a * 100 + b / 2) / b) } else { "0 %".into() }
+impl Vue {
+    fn lien(&self, chemin: &str, change: impl FnOnce(&mut Vue)) -> String {
+        let mut v = self.clone();
+        change(&mut v);
+        let p: Vec<(&str, &str)> = [("saison", v.saison.as_str()), ("lieu", &v.lieu), ("cours", &v.cours)].into_iter().filter(|x| !x.1.is_empty()).collect();
+        if p.is_empty() { chemin.into() } else { format!("{chemin}?{}", serde_html_form::to_string(&p).unwrap_or_default()) }
+    }
+    fn caches(&self) -> Markup {
+        html! { @for (k, v) in [("saison", &self.saison), ("lieu", &self.lieu), ("cours", &self.cours)] { @if !v.is_empty() { input type="hidden" name=(k) value=(v); } } }
+    }
 }
-pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) -> Resultat {
-    let c = Contexte::charger(&st.db).await?;
-    let l = inscrits(&st.db, &c).await?;
-    let n = l.len() as i64;
-    let compte = |f: &dyn Fn(&Adherent) -> bool| l.iter().filter(|a| f(a)).count() as i64;
-    let groupe = |t: &str, v: Vec<(String, i64)>| html! { h2 { (t) } div.g { @for (k, x) in v.iter().filter(|x| x.1 > 0) { (barre(k, &format!("{x} ({})", pourcent(*x, n)), *x, n)) } } };
-    let (du, paye): (i64, i64) = (l.iter().map(|a| a.du).sum(), l.iter().map(|a| a.paye).sum());
-    let reste: i64 = l.iter().map(|a| a.reste().max(0)).sum();
-    let modes: Vec<(String, String, i64)> = sqlx::query_as("SELECT mode, etat, sum(centimes)::bigint FROM reglement WHERE saison_id = $1 AND etat NOT IN ('annule','rejete') GROUP BY 1, 2").bind(c.saison_id).fetch_all(&st.db).await?;
-    let attente: i64 = modes.iter().filter(|m| m.1 == "recu").map(|m| m.2).sum();
-    let seances: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT s.creneau_id, count(*), sum((SELECT count(*) FROM presence p WHERE p.seance_id = s.id) + (SELECT count(*) FROM invite i WHERE i.seance_id = s.id))::bigint
-        FROM seance s WHERE s.le >= make_date($1, 7, 1) AND (EXISTS (SELECT 1 FROM presence p WHERE p.seance_id = s.id) OR EXISTS (SELECT 1 FROM invite i WHERE i.seance_id = s.id)) GROUP BY 1").bind(c.annee).fetch_all(&st.db).await?;
-    let plan = planning(&st.db).await?;
-    let max = seances.iter().map(|s| s.2 * 10 / s.1).max().unwrap_or(0);
-    let recents: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT p.personne_id FROM presence p JOIN seance s ON s.id = p.seance_id WHERE s.le >= current_date - 21").fetch_all(&st.db).await?;
-    let mut absents: Vec<&Adherent> = if seances.is_empty() { vec![] } else { l.iter().filter(|a| !recents.contains(&a.id)).collect() };
-    absents.sort_by_key(|a| a.cle());
-    let cadre = Cadre::charger(&st, &u, "statistiques", None).await?;
+async fn tableau(st: &Etat, u: &Utilisateur) -> sqlx::Result<Vec<Graphique>> {
+    let v: Option<Json<Vec<Graphique>>> = sqlx::query_scalar("SELECT contenu FROM tableau_stat WHERE utilisateur_id = $1").bind(u.id).fetch_optional(&st.db).await?;
+    Ok(v.map_or_else(depart, |v| v.0.into_iter().map(Graphique::valide).collect()))
+}
+/// Lit une seule fois ce qu'il faut pour tous les graphiques demandés.
+async fn donnees(st: &Etat, v: &Vue, l: &[Graphique]) -> Resultat<(Donnees, Vec<(i64, String)>)> {
+    let saisons: Vec<(i64, String)> = sqlx::query_as("SELECT id, libelle FROM saison WHERE annee <= (SELECT s.annee FROM saison s JOIN reglages r ON r.saison_id = s.id) ORDER BY annee").fetch_all(&st.db).await?;
+    let choisie = v.saison.parse::<i64>().ok().and_then(|i| saisons.iter().position(|s| s.0 == i)).unwrap_or(saisons.len() - 1);
+    let toutes = l.iter().any(|g| g.groupe == "saison");
+    let mut lues = vec![];
+    for (i, (id, _)) in saisons.iter().enumerate() {
+        if i != choisie && !toutes {
+            continue;
+        }
+        let c = Contexte::lire(&mut *st.db.acquire().await?, Some(*id)).await?;
+        let mut adherents = inscrits(&st.db, &c).await?;
+        adherents.retain(|a| (v.lieu.is_empty() || a.lieu.as_deref() == Some(&v.lieu)) && (v.cours.is_empty() || c.categorie(a.naissance).is_some_and(|k| k.cours == v.cours)));
+        let versements: Vec<(i64, String, chrono::NaiveDate, i64)> = sqlx::query_as("SELECT x.adhesion_id, r.mode, r.le, x.centimes FROM affectation x JOIN reglement r ON r.id = x.reglement_id WHERE r.saison_id = $1 AND r.etat NOT IN ('annule','rejete')").bind(id).fetch_all(&st.db).await?;
+        lues.push((i, Saison { c, adherents, versements: versements.into_iter().map(|(adhesion, mode, le, centimes)| Versement { adhesion, mode, le, centimes }).collect() }));
+    }
+    let place = lues.iter().position(|x| x.0 == choisie).unwrap_or(0);
+    let mut seances: Vec<Seance> = sqlx::query_as("SELECT s.creneau_id, k.jour, k.debut, k.cours, l.nom AS lieu, s.le, (SELECT count(*) FROM presence p WHERE p.seance_id = s.id) + (SELECT count(*) FROM invite i WHERE i.seance_id = s.id) AS n
+        FROM seance s JOIN creneau k ON k.id = s.creneau_id JOIN lieu l ON l.id = k.lieu_id WHERE s.le >= make_date($1, 7, 1) AND s.le < make_date($1 + 1, 7, 1)").bind(lues[place].1.c.annee).fetch_all(&st.db).await?;
+    seances.retain(|s| s.n > 0 && (v.lieu.is_empty() || s.lieu == v.lieu) && (v.cours.is_empty() || s.cours == v.cours));
+    Ok((Donnees { saisons: lues.into_iter().map(|x| x.1).collect(), choisie: place, seances }, saisons))
+}
+/// Les quatre nombres en tête de page.
+fn reperes(d: &Donnees) -> [(String, &'static str, &'static str); 4] {
+    let l = &d.saisons[d.choisie].adherents;
+    let somme = |f: &dyn Fn(&Adherent) -> i64| l.iter().map(f).sum::<i64>();
+    [
+        (l.len().to_string(), if l.len() > 1 { "adhérents" } else { "adhérent" }, ""),
+        (somme(&|a| a.complet() as i64).to_string(), "dossiers complets", "dossier=complet"),
+        (euros(somme(&|a| a.paye)), "reçus", ""),
+        (euros(somme(&|a| a.reste().max(0))), "restent à recevoir", "paiement=reste"),
+    ]
+}
+pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(v): Query<Vue>) -> Resultat {
+    let l = tableau(&st, &u).await?;
+    let (d, saisons) = donnees(&st, &v, &l).await?;
+    let c = &d.saisons[d.choisie].c;
+    let actuelle = c.saison_id == saisons[saisons.len() - 1].0;
+    let mut absents: Vec<&Adherent> = vec![];
+    if actuelle && !d.seances.is_empty() {
+        let recents: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT p.personne_id FROM presence p JOIN seance s ON s.id = p.seance_id WHERE s.le >= current_date - 21").fetch_all(&st.db).await?;
+        absents = d.saisons[d.choisie].adherents.iter().filter(|a| !recents.contains(&a.id)).collect();
+        absents.sort_by_key(|a| a.cle());
+    }
+    let ajout = v.lien("/statistiques/graphique", |_| {});
+    let cadre = Cadre::charger(&st, &u, "statistiques", v.m.clone()).await?;
     Ok(cadre.page("Statistiques", html! {
-        h1 { "Statistiques" }
-        p.sub { "Saison " (c.saison) }
-        div.k.esp {
-            a href="/adherents" { b { (n) } "adhérent" @if n > 1 { "s" } }
-            a href="/adherents?paiement=reste" { b { (euros(reste)) } "reste à recevoir" }
-        }
-        (groupe("Par cours", c.cours().iter().map(|k| (k.to_string(), compte(&|a| c.categorie(a.naissance).is_some_and(|x| x.cours == *k)))).collect()))
-        (groupe("Par lieu", c.lieux.iter().map(|k| (k.1.clone(), compte(&|a| a.lieu_id == Some(k.0)))).collect()))
-        (groupe("Par sexe", [("F", "Féminin"), ("M", "Masculin"), ("", "Non renseigné")].iter().map(|k| (k.1.to_string(), compte(&|a| a.sexe == k.0))).collect()))
-        h2 { "Paiements" }
-        div.g {
-            (barre("Reçu", &format!("{} sur {}", euros(paye), euros(du)), paye, du))
-            (barre("Dont chèques à déposer", &euros(attente), attente, paye))
-            @for (k, t) in MODES { @let m: i64 = modes.iter().filter(|m| m.0 == k).map(|m| m.2).sum(); @if m > 0 { div.r { div { (t) } span.num { (euros(m)) } } } }
-        }
-        h2 { "Dossiers" }
-        div.g {
-            @let (li, d, co) = (compte(&|a| a.licence.is_some()), compte(&|a| a.doc_type.is_some()), compte(&|a| a.complet()));
-            (barre("Licences validées", &format!("{li} sur {n}"), li, n)) (barre("Certificats reçus", &format!("{d} sur {n}"), d, n)) (barre("Dossiers complets", &format!("{co} sur {n}"), co, n))
-            @for f in c.licences() { @let x = compte(&|a| a.licence.as_deref() == Some(&f)); @if x > 0 { div.r { div { "Licences " (f) } span.num { (x) } } } }
-        }
-        h2 { "Présences, moyenne par cours" }
-        div.g {
-            @for k in &plan { @if let Some(s) = seances.iter().find(|s| s.0 == k.id) { @let m = s.2 * 10 / s.1; (barre(&format!("{} {}, {}", JOURS[k.jour as usize - 1], k.debut.format("%Hh%M"), k.titre()), &format!("{},{} sur {} séance{}", m / 10, m % 10, s.1, if s.1 > 1 { "s" } else { "" }), m, max)) } }
-            @if seances.is_empty() { p.empty { "Aucun appel enregistré cette saison" } }
-        }
-        @if !absents.is_empty() {
-            h2 { "Pas venus depuis 3 semaines (" (absents.len()) ")" }
-            div.g { @for a in &absents { a.r href={"/adherents/" (a.id)} { div { strong { (a.prenom) " " (a.nom) } small { (a.lieu.as_deref().unwrap_or("")) } } } } }
+        div.stats {
+            div.ttl { h1 { "Statistiques" } button.rd2 hx-get=(ajout) hx-target="#dlg" aria-label="Ajouter un graphique" { (ic("ajouter")) } }
+            @if saisons.len() > 1 { div.cs role="group" aria-label="Saison" { @for (id, n) in saisons.iter().rev() { a href=(v.lien("/statistiques", |x| x.saison = id.to_string())) aria-current=[(*id == c.saison_id).then_some("true")] { (n) } } } }
+            @else { p.sub { "Saison " (c.saison) } }
+            (puces("Cours", &v.cours, c.cours().into_iter().map(String::from), |k| v.lien("/statistiques", |x| x.cours = k.into())))
+            (puces("Lieu", &v.lieu, c.lieux.iter().map(|k| k.1.clone()), |k| v.lien("/statistiques", |x| x.lieu = k.into())))
+            div.k.k4 { @for (n, t, lien) in reperes(&d) {
+                @if actuelle { a href=(format!("/adherents?{}&{lien}", serde_html_form::to_string([("cours", v.cours.as_str()), ("lieu", &v.lieu)]).unwrap_or_default())) { b { (n) } (t) } } @else { div { b { (n) } (t) } }
+            } }
+            div.graphes {
+                @for (i, g) in l.iter().enumerate() {
+                    section.graphe {
+                        header { h2 { (g.titre()) } button.rd2 hx-get=(format!("{ajout}{}i={i}", if ajout.contains('?') { "&" } else { "?" })) hx-target="#dlg" aria-label={"Modifier : " (g.titre())} { (ic("crayon")) } }
+                        (dessiner(&calculer(g, &d)))
+                    }
+                }
+            }
+            @if l.is_empty() { div.g { p.empty { "Aucun graphique. Ajoutez-en un avec le bouton +." } } }
+            div.deux.esp { a.p.bt href=(v.lien("/statistiques/pdf", |_| {})) download="" { "Télécharger le PDF" } button.p.sec hx-get=(ajout) hx-target="#dlg" { "Ajouter un graphique" } }
+            form method="post" action="/statistiques/ordre" { (v.caches()) button.t name="action" value="depart" { "Revenir aux graphiques de départ" } }
+            p.foot { "Vos graphiques sont propres à votre compte. Le PDF reprend cette page, avec les mêmes filtres." }
+            @if !absents.is_empty() {
+                h2 { "Pas venus depuis 3 semaines (" (absents.len()) ")" }
+                div.g { @for a in &absents { a.r href={"/adherents/" (a.id)} { div { strong { (a.prenom) " " (a.nom) } small { (a.lieu.as_deref().unwrap_or("")) } } } } }
+            }
+            div #bulle role="status" hidden {}
         }
     }).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Choix {
+    i: Option<usize>,
+    mesure: String,
+    groupe: String,
+    detail: String,
+    forme: String,
+    saison: String,
+    lieu: String,
+    cours: String,
+    action: String,
+}
+impl Choix {
+    fn vue(&self) -> Vue {
+        Vue { saison: self.saison.clone(), lieu: self.lieu.clone(), cours: self.cours.clone(), m: None }
+    }
+    fn graphique(&self) -> Graphique {
+        Graphique { mesure: self.mesure.clone(), groupe: self.groupe.clone(), detail: self.detail.clone(), forme: self.forme.clone() }.valide()
+    }
+}
+/// Feuille de réglage : chaque changement redessine l'aperçu et les choix encore possibles.
+pub async fn composer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(q): Query<Choix>) -> Resultat {
+    let l = tableau(&st, &u).await?;
+    let i = q.i.filter(|i| *i < l.len());
+    let g = match i {
+        Some(i) if q.mesure.is_empty() => l[i].clone(),
+        _ => q.graphique(),
+    };
+    let (d, _) = donnees(&st, &q.vue(), std::slice::from_ref(&g)).await?;
+    let liste = |nom: &str, titre: &str, v: &str, o: Vec<(&str, &str)>| html! { label.f { span { (titre) } select id={"c-" (nom)} name=(nom) hx-get="/statistiques/graphique" hx-include="#fm" hx-trigger="change" hx-target="#dlg" { @for (k, t) in o { option value=(k) selected[k == v] { (t) } } } } };
+    let bouge = |a: &str, t: &str, classe: &str| html! { button class=(classe) type="button" hx-post="/statistiques/ordre" hx-vals=(json!({"action": a})) hx-include="#fm" hx-target="#dlg" { (t) } };
+    Ok(feuille(if i.is_some() { "Modifier le graphique" } else { "Nouveau graphique" }, Some("/statistiques/graphique"), None, html! {
+        @if let Some(i) = i { input type="hidden" name="i" value=(i); }
+        (q.vue().caches())
+        div.g {
+            (liste("mesure", "Montrer", &g.mesure, MESURES.iter().map(|m| (m.0, m.1)).collect()))
+            (liste("groupe", "Par", &g.groupe, g.groupes()))
+            @if g.details().len() > 1 { (liste("detail", "Détail", &g.detail, g.details())) }
+        }
+        fieldset.seg { legend.cache { "Forme" } @for (k, t) in g.formes() { label { input type="radio" name="forme" id={"f-" (k)} value=(k) checked[k == g.forme] hx-get="/statistiques/graphique" hx-include="#fm" hx-trigger="change" hx-target="#dlg"; span { (t) } } } }
+        section.graphe.apercu { header { h2 { (g.titre()) } } (dessiner(&calculer(&g, &d))) }
+        button.p.esp { (if i.is_some() { "Enregistrer" } else { "Ajouter" }) }
+        @if let Some(i) = i {
+            div.deux { @if i > 0 { (bouge("monter", "Monter", "t")) } @if i + 1 < l.len() { (bouge("descendre", "Descendre", "t")) } (bouge("retirer", "Retirer", "t ko")) }
+        }
+    }).into_response())
+}
+const GRAPHIQUES_MAX: usize = 20;
+async fn garder(st: &Etat, u: &Utilisateur, l: &[Graphique]) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO tableau_stat (utilisateur_id, contenu) VALUES ($1,$2) ON CONFLICT (utilisateur_id) DO UPDATE SET contenu = excluded.contenu").bind(u.id).bind(Json(l)).execute(&st.db).await.map(|_| ())
+}
+pub async fn enregistrer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Form(q): Form<Choix>) -> Resultat {
+    let mut l = tableau(&st, &u).await?;
+    match q.i {
+        Some(i) if i < l.len() => l[i] = q.graphique(),
+        _ if l.len() < GRAPHIQUES_MAX => l.push(q.graphique()),
+        _ => return Ok(a_corriger(feuille("Nouveau graphique", None, Some("Vous avez déjà 20 graphiques. Retirez-en un d'abord."), html! {}))),
+    }
+    garder(&st, &u, &l).await?;
+    Ok(aller(&q.vue().lien("/statistiques", |_| {})))
+}
+pub async fn ordonner(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, h: axum::http::HeaderMap, Form(q): Form<Choix>) -> Resultat {
+    let vers = q.vue().lien("/statistiques", |_| {});
+    let mut l = tableau(&st, &u).await?;
+    match (q.action.as_str(), q.i.filter(|i| *i < l.len())) {
+        ("depart", _) => {
+            sqlx::query("DELETE FROM tableau_stat WHERE utilisateur_id = $1").bind(u.id).execute(&st.db).await?;
+        }
+        ("monter", Some(i)) if i > 0 => l.swap(i, i - 1),
+        ("descendre", Some(i)) if i + 1 < l.len() => l.swap(i, i + 1),
+        ("retirer", Some(i)) => {
+            l.remove(i);
+        }
+        _ => {}
+    }
+    if q.action != "depart" {
+        garder(&st, &u, &l).await?;
+    }
+    // Le lien « graphiques de départ » est un formulaire ordinaire, hors de la feuille.
+    Ok(if h.contains_key("hx-request") { aller(&vers) } else { axum::response::Redirect::to(&vers).into_response() })
+}
+
+pub async fn pdf(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(v): Query<Vue>) -> Resultat {
+    const ENCRE: [f32; 3] = [0.114, 0.114, 0.122];
+    const GRIS: [f32; 3] = [0.431, 0.431, 0.451];
+    let l = tableau(&st, &u).await?;
+    let (d, _) = donnees(&st, &v, &l).await?;
+    let association: String = sqlx::query_scalar("SELECT nom FROM reglages").fetch_one(&st.db).await?;
+    let saison = d.saisons[d.choisie].c.saison.clone();
+    let mut p = Document::default();
+    p.pied = format!("{association}, statistiques {saison}");
+    let haut = p.y;
+    p.texte(GAUCHE, haut, &association, 10.0, false, GRIS);
+    p.texte(GAUCHE, haut - 24.0, &format!("Statistiques {saison}"), 20.0, true, ENCRE);
+    let filtres: Vec<&str> = [v.cours.as_str(), &v.lieu].into_iter().filter(|x| !x.is_empty()).collect();
+    p.texte(GAUCHE, haut - 40.0, &format!("Au {}{}", date(auj()), if filtres.is_empty() { ", tous les cours et tous les lieux".to_string() } else { format!(", seulement : {}", filtres.join(", ")) }), 9.0, false, GRIS);
+    let quart = (DROITE - GAUCHE) / 4.0;
+    for (i, (n, t, _)) in reperes(&d).iter().enumerate() {
+        p.texte(GAUCHE + quart * i as f32, haut - 74.0, n, 17.0, true, ENCRE);
+        p.texte(GAUCHE + quart * i as f32, haut - 88.0, t, 8.5, false, GRIS);
+    }
+    p.ligne(GAUCHE, haut - 102.0, DROITE, haut - 102.0, 0.6, [0.878, 0.878, 0.898]);
+    p.y = haut - 120.0;
+    // Deux colonnes : chaque paire partage la même ligne, et un graphique n'est jamais coupé.
+    let large = (DROITE - GAUCHE - 28.0) / 2.0;
+    let rendus: Vec<Rendu> = l.iter().map(|g| calculer(g, &d)).collect();
+    for paire in rendus.chunks(2) {
+        let h = paire.iter().map(|r| hauteur(&p, r, large)).fold(0.0, f32::max);
+        p.place(h);
+        let y = p.y;
+        for (i, r) in paire.iter().enumerate() {
+            imprimer(&mut p, r, GAUCHE + i as f32 * (large + 28.0), y, large);
+        }
+        p.y = y - h;
+    }
+    let mut c = st.db.acquire().await?;
+    journal::ecrire(&mut c, Some(u.id), "export", "statistiques", None, json!({"texte": format!("Statistiques {saison} en PDF, {} graphiques", l.len())})).await?;
+    let nom = format!("statistiques-{saison}.pdf");
+    Ok(([(header::CONTENT_TYPE, "application/pdf".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{nom}\""))], p.finir(&format!("Statistiques {saison}"))).into_response())
 }
 
 type Colonne = (&'static str, &'static str, fn(&Adherent, &Contexte) -> String);

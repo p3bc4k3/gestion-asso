@@ -435,7 +435,7 @@ fn libelle(action: &str, objet: &str) -> String {
         "rappel" => return "Rappels envoyés".into(),
         "renvoi" => return "E-mail renvoyé".into(),
         "envoi" => return "Facture envoyée par e-mail".into(),
-        "export" => return "Export de la liste".into(),
+        "export" => return "Export".into(),
         "double_activee" => return "Double authentification activée".into(),
         "double_codes" => return "Nouveaux codes de secours".into(),
         "double_retiree" => return "Double authentification retirée".into(),

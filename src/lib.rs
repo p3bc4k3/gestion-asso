@@ -4,6 +4,7 @@ pub mod demo;
 pub mod double;
 pub mod droits;
 pub mod erreurs;
+pub mod graphiques;
 pub mod journal;
 pub mod metier;
 pub mod pages;
@@ -101,6 +102,9 @@ pub fn application(st: Etat) -> Router {
         .route("/cautions/{id}/rembourser", post(cautions::rembourser))
         .route("/statistiques", get(statistiques::voir))
         .route("/exports", get(statistiques::exports).post(statistiques::exporter))
+        .route("/statistiques/graphique", get(statistiques::composer).post(statistiques::enregistrer))
+        .route("/statistiques/ordre", post(statistiques::ordonner))
+        .route("/statistiques/pdf", get(statistiques::pdf))
         .route("/presences", get(presences::voir).post(presences::pointer))
         .route("/presences/chercher", get(presences::chercher))
         .route("/presences/invite", post(presences::invite))
