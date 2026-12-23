@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.4, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
+> **Version 0.5, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 
@@ -50,20 +50,49 @@ Les informations de santé sont réservées aux administrateurs et aux comptes �
 
 ## Sauvegarder et restaurer
 
-Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont gardées. **Elles sont sur la même machine et ne sont pas chiffrées** : copiez-les ailleurs, sur un support chiffré.
+Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont gardées. Elles sont sur la même machine et ne sont pas chiffrées : il en faut une ailleurs.
+
+### Copie chiffrée sur un NAS
+
+1. Sur le NAS, créer un partage et un compte réservés à cet usage. Activer les instantanés ou la corbeille du partage si le NAS le permet.
+2. Créer la paire de clés :
+   ```bash
+   docker compose build sauvegarde
+   docker compose run --rm --no-deps --entrypoint age-keygen sauvegarde
+   ```
+3. Garder **tout ce qui s'affiche** dans un gestionnaire de mots de passe, et sur papier hors de chez vous. **Sans la clé privée (`AGE-SECRET-KEY-…`), les copies du NAS sont illisibles, sans aucun recours.**
+4. Mettre la clé publique (`age1…`) et les réglages du NAS dans les lignes `COPIE_…` de `.env`.
+5. Vérifier, puis lancer :
+   ```bash
+   docker compose run --rm sauvegarde nas
+   docker compose up -d
+   ```
+
+Réglages affiche la date de la dernière copie, et l'accueil prévient les administrateurs si elle a plus de 36 heures.
+Un NAS dans le même bâtiment protège d'une panne de disque, pas d'un incendie ni d'un vol.
+
+### Restaurer
 
 ```bash
-docker compose logs sauvegarde                             # vérifier que la copie du jour est faite
 outils/restaurer.sh sauvegardes/gestion-AAAA-MM-JJ-HHMMSS.dump
 ```
+
+Depuis le NAS : copier le fichier `.dump.age` dans `sauvegardes/`, mettre la clé privée dans un fichier, puis :
+
+```bash
+outils/restaurer.sh sauvegardes/gestion-AAAA-MM-JJ-HHMMSS.dump.age cle-privee.txt
+rm cle-privee.txt
+```
+
+Faire l'essai au moins une fois avant d'en avoir besoin.
 
 ## Envoyer des e-mails
 
 1. Remplir les lignes `SMTP_…` du fichier `.env` avec les réglages de votre messagerie.
 2. Lancer `docker compose up -d`.
-3. Dans Réglages > E-mails, envoyer un test.
+3. Dans Réglages > E-mails, envoyer un test. Même avec `ESSAI_LOCAL=1`, ce test peut partir, mais seulement vers l'adresse d'envoi elle-même.
 
-Avec Gmail : activer la validation en deux étapes du compte, puis créer un « mot de passe d'application ». Les messageries limitent le nombre d'envois par jour.
+Avec Gmail : serveur `smtp.gmail.com`, port `587`. Activer la validation en deux étapes du compte (https://myaccount.google.com/security), puis créer un mot de passe d'application (https://myaccount.google.com/apppasswords). Un compte gratuit envoie environ 500 e-mails par jour.
 Tant que `ESSAI_LOCAL=1`, les e-mails sont préparés et affichés, mais aucun ne part.
 
 ## Mettre à jour
@@ -75,6 +104,11 @@ git pull && docker compose up -d --build
 
 La structure de la base se met à jour au démarrage.
 
+## Double authentification
+
+Obligatoire pour les administrateurs et le trésorier, facultative pour les autres (Plus > Sécurité), et jamais imposée avec `ESSAI_LOCAL=1`.
+Téléphone perdu : utiliser un code de secours, ou demander à un autre administrateur de la réinitialiser depuis Comptes.
+
 ## Mot de passe oublié
 
 Un administrateur crée un nouveau lien depuis Comptes. S'il n'y en a plus aucun qui puisse se connecter :
@@ -82,6 +116,8 @@ Un administrateur crée un nouveau lien depuis Comptes. S'il n'y en a plus aucun
 ```bash
 docker compose exec app gestion-asso acces adresse@exemple.fr
 ```
+
+Cette commande retire aussi la double authentification du compte, à refaire à la connexion.
 
 ## Développer
 

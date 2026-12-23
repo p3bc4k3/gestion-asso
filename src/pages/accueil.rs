@@ -24,11 +24,13 @@ pub async fn accueil(State(st): State<Etat>, Extension(u): Extension<Utilisateur
     let anciens: i64 = sqlx::query_scalar("SELECT count(*) FROM personne p WHERE NOT EXISTS (SELECT 1 FROM adhesion a WHERE a.personne_id = p.id AND a.saison_id = $1)").bind(c.saison_id).fetch_one(&st.db).await?;
     let cheques: (i64, i64) = sqlx::query_as("SELECT count(*), coalesce(sum(centimes), 0)::bigint FROM reglement WHERE etat = 'recu' AND mois <= $1").bind(auj()).fetch_one(&st.db).await?;
     let annules: Vec<Paiement> = if modif { sqlx::query_as(&format!("{PAIEMENT} WHERE r.etat IN ('annule','rejete') AND r.clos_le > now() - interval '30 days' ORDER BY r.clos_le DESC LIMIT 5")).fetch_all(&st.db).await? } else { vec![] };
+    let alerte = if u.peut(Action::Administrer) { super::reglages::alerte_sauvegardes(&st).await? } else { None };
     let ligne = |href: &str, t: &str, d: &str, n: usize| html! { a.r href=(href) { div { strong { (t) } small { (d) } } span.num { (n) } (ic("suite")) } };
     let n = |f: &dyn Fn(&super::adherents::Adherent) -> bool| l.iter().filter(|a| f(a)).count();
     Ok(cadre.page("Accueil", html! {
         h1 { "Bonjour " (u.nom.split_whitespace().next().unwrap_or("")) }
         p.sub { "Saison " (c.saison) }
+        @if let Some(a) = &alerte { a.msg.ko.lien href="/reglages" role="alert" { (a) } }
         @if u.peut(Action::VoirAdherents) {
             div.k.esp {
                 a href="/adherents" { b { (l.len()) } "adhérent" @if l.len() > 1 { "s" } }
@@ -63,6 +65,7 @@ pub async fn plus(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) 
             @for (h, i, t, a) in [("/factures", "facture", "Factures", Action::ModifierAdherents), ("/rappels", "cloche", "Rappels", Action::ModifierAdherents), ("/validations/licences", "licence", "Licences et certificats", Action::ModifierAdherents), ("/reinscriptions", "revenir", "Réinscriptions", Action::ModifierAdherents), ("/statistiques", "stats", "Statistiques", Action::VoirAdherents), ("/exports", "export", "Exports", Action::ModifierAdherents), ("/utilisateurs", "cle", "Comptes", Action::Administrer), ("/reglages", "reglages", "Réglages", Action::Administrer), ("/journal", "journal", "Journal", Action::Administrer)] {
                 @if u.peut(a) { a.r href=(h) { span.bl { (ic(i)) } div { strong { (t) } } (ic("suite")) } }
             }
+            a.r href="/securite" { span.bl { (ic("cle")) } div { strong { "Sécurité" } small { "Double authentification" } } (ic("suite")) }
             div.r { div { strong { (u.nom) } small { (u.email) ", " (u.role.libelle()) } } }
         }
         form.esp method="post" action="/deconnexion" { button.t.ko { "Se déconnecter" } }

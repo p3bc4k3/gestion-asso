@@ -73,20 +73,24 @@ pub enum Connexion {
     Refusee,
     TropDEssais,
 }
-pub async fn connecter(db: &PgPool, email: &str, mdp: String) -> anyhow::Result<Connexion> {
-    let email = email.trim().to_lowercase();
-    let cle: String = empreinte(&email);
+/// Compte et note un essai d'un seul geste, même si plusieurs arrivent ensemble. Faux : trop d'essais en 15 minutes.
+pub async fn noter_essai(db: &PgPool, quoi: &str, max: i64) -> sqlx::Result<bool> {
+    let cle = empreinte(quoi);
     let mut tx = db.begin().await?;
-    // Compter et noter l'essai d'un seul geste, même si plusieurs essais arrivent ensemble.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(&cle).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM tentative WHERE le < now() - interval '15 minutes'").execute(&mut *tx).await?;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tentative WHERE cle = $1").bind(&cle).fetch_one(&mut *tx).await?;
-    if n >= ESSAIS_MAX {
-        tx.commit().await?;
+    if n < max {
+        sqlx::query("INSERT INTO tentative (cle) VALUES ($1)").bind(&cle).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(n < max)
+}
+pub async fn connecter(db: &PgPool, email: &str, mdp: String) -> anyhow::Result<Connexion> {
+    let email = email.trim().to_lowercase();
+    if !noter_essai(db, &email, ESSAIS_MAX).await? {
         return Ok(Connexion::TropDEssais);
     }
-    sqlx::query("INSERT INTO tentative (cle) VALUES ($1)").bind(&cle).execute(&mut *tx).await?;
-    tx.commit().await?;
 
     let u: Option<(i64, String)> =
         sqlx::query_as("SELECT id, mot_de_passe FROM utilisateur WHERE email = $1 AND actif AND mot_de_passe IS NOT NULL")
@@ -98,15 +102,18 @@ pub async fn connecter(db: &PgPool, email: &str, mdp: String) -> anyhow::Result<
         return Ok(Connexion::Refusee);
     }
     let id = id.expect("compte vérifié");
-    sqlx::query("DELETE FROM tentative WHERE cle = $1").bind(&cle).execute(db).await?;
+    sqlx::query("DELETE FROM tentative WHERE cle = $1").bind(empreinte(&email)).execute(db).await?;
     Ok(Connexion::Ouverte(ouvrir(db, id).await?))
 }
 pub async fn ouvrir(db: &PgPool, id: i64) -> anyhow::Result<String> {
     let j = jeton();
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM session WHERE vue_le < now() - interval '12 hours' OR creee_le < now() - interval '30 days'").execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO session (empreinte, utilisateur_id) VALUES ($1,$2)").bind(empreinte(&j)).bind(id).execute(&mut *tx).await?;
-    crate::journal::ecrire(&mut tx, Some(id), "connexion", "utilisateur", Some(id), serde_json::json!({})).await?;
+    // Avec la double authentification, la session n'ouvre rien tant que le code n'est pas donné.
+    let validee: bool = sqlx::query_scalar("INSERT INTO session (empreinte, utilisateur_id, validee) SELECT $1, id, totp IS NULL FROM utilisateur WHERE id = $2 RETURNING validee").bind(empreinte(&j)).bind(id).fetch_one(&mut *tx).await?;
+    if validee {
+        crate::journal::ecrire(&mut tx, Some(id), "connexion", "utilisateur", Some(id), serde_json::json!({})).await?;
+    }
     tx.commit().await?;
     Ok(j)
 }
@@ -151,8 +158,15 @@ pub async fn garde(State(st): State<Etat>, mut req: Request, suite: Next) -> Res
         let session = match lire_cookie(req.headers(), st.cookie_sur) {
             Some(j) => {
                 let e = empreinte(&j);
-                let u: Option<Utilisateur> = sqlx::query_as(
-                    "SELECT u.id, u.nom, u.email, u.role, u.sante FROM session s JOIN utilisateur u ON u.id = s.utilisateur_id
+                #[derive(sqlx::FromRow)]
+                struct Rangee {
+                    #[sqlx(flatten)]
+                    u: Utilisateur,
+                    validee: bool,
+                    double: bool,
+                }
+                let u: Option<Rangee> = sqlx::query_as(
+                    "SELECT u.id, u.nom, u.email, u.role, u.sante, s.validee, u.totp IS NOT NULL AS double FROM session s JOIN utilisateur u ON u.id = s.utilisateur_id
                      WHERE s.empreinte = $1 AND u.actif AND s.vue_le > now() - interval '12 hours' AND s.creee_le > now() - interval '30 days'",
                 )
                 .bind(&e)
@@ -162,16 +176,24 @@ pub async fn garde(State(st): State<Etat>, mut req: Request, suite: Next) -> Res
             }
             None => None,
         };
-        let Some((e, u)) = session else {
+        let htmx = req.headers().contains_key("hx-request");
+        // htmx remplacerait un morceau de page : lui demander de changer de page.
+        let envoyer = |vers: &str| if htmx { ([("hx-redirect", vers)], "").into_response() } else { Redirect::to(vers).into_response() };
+        let Some((e, r)) = session else {
             let pret: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reglages)").fetch_one(&st.db).await?;
             let vers = if pret { "/connexion" } else { "/installation" };
-            // htmx remplacerait un morceau de page : lui demander de changer de page.
-            if req.headers().contains_key("hx-request") {
-                return Ok(([("hx-redirect", vers)], "").into_response());
-            }
-            return Ok(Redirect::to(vers).into_response());
+            return Ok(envoyer(vers));
         };
         sqlx::query("UPDATE session SET vue_le = now() WHERE empreinte = $1 AND vue_le < now() - interval '5 minutes'").bind(&e).execute(&st.db).await?;
+        let u = r.u;
+        if chemin != "/deconnexion" {
+            if !r.validee && chemin != "/connexion/code" {
+                return Ok(envoyer("/connexion/code"));
+            }
+            if r.validee && !r.double && !chemin.starts_with("/securite") && crate::pages::securite::obligatoire(&st, u.role) {
+                return Ok(envoyer("/securite"));
+            }
+        }
         if !u.peut(action) {
             return Err(Erreur::Interdit);
         }

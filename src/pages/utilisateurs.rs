@@ -36,8 +36,9 @@ struct Compte {
     sante: bool,
     actif: bool,
     pret: bool,
+    double: bool,
 }
-const COMPTE: &str = "SELECT id, nom, email, role, sante, actif, mot_de_passe IS NOT NULL AS pret FROM utilisateur";
+const COMPTE: &str = "SELECT id, nom, email, role, sante, actif, mot_de_passe IS NOT NULL AS pret, totp IS NOT NULL AS double FROM utilisateur";
 
 pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(q): Query<Msg>) -> Resultat {
     let l: Vec<Compte> = sqlx::query_as(&format!("{COMPTE} ORDER BY actif DESC, nom")).fetch_all(&st.db).await?;
@@ -124,6 +125,7 @@ pub async fn lien_de_secours(db: &sqlx::PgPool, email: &str) -> anyhow::Result<S
     let id: Option<i64> = sqlx::query_scalar("SELECT id FROM utilisateur WHERE email = $1 AND actif").bind(email.trim().to_lowercase()).fetch_optional(&mut *tx).await?;
     let Some(id) = id else { anyhow::bail!("aucun compte actif avec cette adresse") };
     let j = preparer_lien(&mut tx, None, id).await?;
+    super::securite::retirer(&mut tx, None, id).await?;
     tx.commit().await?;
     Ok(j)
 }
@@ -143,6 +145,7 @@ fn vue_fiche(c: &Compte, s: &Saisie, e: Option<&str>) -> Markup {
         div.g.esp { (coche("actif", "Compte actif", s.actif.is_some(), false)) }
         button.p.esp { "Enregistrer" }
         button.t.esp type="button" hx-post={"/utilisateurs/" (c.id) "/invitation"} hx-target="#dlg" { "Créer un nouveau lien de mot de passe" }
+        @if c.double { button.t.ko.esp type="button" hx-post={"/utilisateurs/" (c.id) "/double"} hx-target="#dlg" { "Réinitialiser la double authentification" } p.foot { "Seulement si la personne a perdu son téléphone et ses codes de secours. Vérifiez que la demande vient bien d'elle." } }
     })
 }
 async fn compte(st: &Etat, id: i64) -> Resultat<Compte> {
@@ -185,6 +188,18 @@ pub async fn enregistrer(State(st): State<Etat>, Extension(u): Extension<Utilisa
     })).await?;
     tx.commit().await?;
     Ok(aller("/utilisateurs?m=compte"))
+}
+/// Jamais sur son propre compte : une session laissée ouverte suffirait à retirer la protection.
+pub async fn retirer_double(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>) -> Resultat {
+    let c = compte(&st, id).await?;
+    if id == u.id || !c.double {
+        return Err(Erreur::Introuvable);
+    }
+    let mut tx = st.db.begin().await?;
+    super::securite::retirer(&mut tx, Some(u.id), id).await?;
+    sqlx::query("DELETE FROM session WHERE utilisateur_id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(aller("/utilisateurs?m=double"))
 }
 pub async fn inviter(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, h: HeaderMap, Path(id): Path<i64>) -> Resultat {
     let c = compte(&st, id).await?;

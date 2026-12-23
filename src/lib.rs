@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod courrier;
 pub mod demo;
+pub mod double;
 pub mod droits;
 pub mod erreurs;
 pub mod journal;
@@ -19,6 +20,8 @@ pub struct Etat {
     pub db: PgPool,
     /// Cookies réservés au HTTPS. Désactivable seulement pour un essai local.
     pub cookie_sur: bool,
+    /// Double authentification obligatoire pour les administrateurs et le trésorier.
+    pub double_auth: bool,
     pub courrier: std::sync::Arc<courrier::Courrier>,
 }
 
@@ -48,6 +51,11 @@ pub fn application(st: Etat) -> Router {
         .route("/installation", get(installation::formulaire).post(installation::installer))
         .route("/connexion", get(connexion::formulaire).post(connexion::entrer))
         .route("/invitation/{jeton}", get(connexion::invitation).post(connexion::accepter))
+        .route("/connexion/code", get(securite::demander).post(securite::verifier))
+        .route("/securite", get(securite::voir).post(securite::activer))
+        .route("/securite/codes", post(securite::nouveaux_codes))
+        .route("/securite/desactiver", post(securite::desactiver))
+        .route("/utilisateurs/{id}/double", post(utilisateurs::retirer_double))
         .route("/deconnexion", post(connexion::sortir))
         .route("/", get(accueil::accueil))
         .route("/plus", get(accueil::plus))

@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 # Remplace toutes les données par celles d'une sauvegarde. Le fichier doit être dans sauvegardes/.
-# Usage, depuis le dossier du logiciel : outils/restaurer.sh sauvegardes/gestion-….dump
+# Usage, depuis le dossier du logiciel :
+#   outils/restaurer.sh sauvegardes/gestion-….dump
+#   outils/restaurer.sh sauvegardes/gestion-….dump.age cle-privee.txt   (copie chiffrée reprise du NAS)
 set -euo pipefail
 f=${1:?indiquez le fichier de sauvegarde}
 [ "$(dirname "$f")" = sauvegardes ] && [ -s "$f" ] || { echo "fichier introuvable dans sauvegardes/, ou vide : $f" >&2; exit 1; }
+if [[ "$f" == *.age ]]; then
+  cle=${2:?indiquez le fichier qui contient la clé privée}
+  clair="${f%.age}"
+  # La clé passe par l'entrée standard : elle n'est écrite ni sur le disque du serveur, ni dans une ligne de commande.
+  docker compose exec -T sauvegarde bash -c 'umask 077; age -d -i - -o "$1" "$2"' _ "/sauvegardes/$(basename "$clair")" "/sauvegardes/$(basename "$f")" < "$cle" || { echo "déchiffrement impossible : mauvaise clé ou fichier abîmé" >&2; exit 1; }
+  f=$clair
+fi
 read -rp "Toutes les données actuelles seront remplacées par $f. Tapez OUI : " r
 [ "$r" = OUI ] || { echo "Annulé."; exit 1; }
 docker compose stop app

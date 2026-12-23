@@ -10,6 +10,7 @@ pub mod presences;
 pub mod rappels;
 pub mod reglages;
 pub mod saisie;
+pub mod securite;
 pub mod statistiques;
 pub mod utilisateurs;
 pub mod validations;

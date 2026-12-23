@@ -33,9 +33,9 @@ services:
       interval: 5s
       retries: 20
 
-  # Une copie par jour dans ./sauvegardes, les 30 dernières sont gardées.
+  # Une copie par jour dans ./sauvegardes, les 30 dernières sont gardées. Puis une copie chiffrée sur le NAS, si COPIE_NAS est rempli.
   sauvegarde:
-    image: postgres:16-bookworm
+    build: ./outils
     restart: unless-stopped
     environment:
       PGHOST: base
@@ -43,6 +43,12 @@ services:
       PGDATABASE: gestion
       PGPASSWORD: ${MOT_DE_PASSE_BASE:?à définir dans .env}
       TZ: Europe/Paris
+      COPIE_NAS: ${COPIE_NAS:-}
+      COPIE_PORT: ${COPIE_PORT:-445}
+      COPIE_DOSSIER: ${COPIE_DOSSIER:-}
+      COPIE_UTILISATEUR: ${COPIE_UTILISATEUR:-}
+      COPIE_MOT_DE_PASSE: ${COPIE_MOT_DE_PASSE:-}
+      COPIE_CLE: ${COPIE_CLE:-}
     volumes: ["./sauvegardes:/sauvegardes", "./outils/sauvegarder.sh:/sauvegarder.sh:ro"]
     entrypoint: ["bash", "/sauvegarder.sh"]
     depends_on:

@@ -42,9 +42,30 @@ async fn creer_suivante(c: &mut sqlx::PgConnection, actuelle: i64, annee: i32) -
     sqlx::query_scalar("SELECT id FROM saison WHERE annee = $1").bind(annee).fetch_one(c).await
 }
 
+/// Libellé, état, et vrai si tout va bien.
+async fn etat_sauvegardes(st: &Etat) -> sqlx::Result<Vec<(&'static str, String, bool)>> {
+    let (locale, distante, prevue): (Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<bool>) = sqlx::query_as(
+        "SELECT (SELECT max(le) FROM sauvegarde WHERE locale), (SELECT max(le) FROM sauvegarde WHERE distante), (SELECT distante IS NOT NULL FROM sauvegarde ORDER BY id DESC LIMIT 1)").fetch_one(&st.db).await?;
+    let dire = |d: Option<DateTime<Utc>>| match d {
+        None => ("Aucune pour l'instant".to_string(), false),
+        Some(d) => (d.with_timezone(&Local).format("%d/%m/%Y à %H:%M").to_string(), Utc::now() - d < chrono::Duration::hours(36)),
+    };
+    let (l, d) = (dire(locale), dire(distante));
+    Ok(vec![("Sur cette machine", l.0, l.1), if prevue == Some(true) || distante.is_some() { ("Copie sur le NAS", d.0, d.1) } else { ("Copie sur le NAS", "Pas configurée".into(), false) }])
+}
+/// Pour l'accueil : ce qui ne va pas, ou rien.
+pub async fn alerte_sauvegardes(st: &Etat) -> sqlx::Result<Option<String>> {
+    // Installation toute récente : laisser le temps à la première copie.
+    let recente: bool = sqlx::query_scalar("SELECT coalesce(min(cree_le) > now() - interval '1 day', true) FROM utilisateur").fetch_one(&st.db).await?;
+    if recente || !st.cookie_sur {
+        return Ok(None);
+    }
+    Ok(etat_sauvegardes(st).await?.into_iter().find(|x| !x.2).map(|x| format!("Sauvegarde à vérifier. {} : {}.", x.0, x.1.to_lowercase())))
+}
 pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(q): Query<Msg>) -> Resultat {
     let c = Contexte::charger(&st.db).await?;
     let cadre = Cadre::charger(&st, &u, "reglages", q.m).await?;
+    let sauvegardes = etat_sauvegardes(&st).await?;
     let cours = planning(&st.db).await?;
     let prochaine = match suivante(&mut *st.db.acquire().await?, c.annee + 1).await? {
         Some(id) => Some(Contexte::lire(&mut *st.db.acquire().await?, Some(id)).await?),
@@ -69,7 +90,9 @@ pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, 
             button.r.t hx-get="/reglages/association" hx-target="#dlg" { "Modifier les coordonnées et mentions" }
         }
         h2 { "E-mails" }
-        div.g { button.r hx-get="/reglages/courriel" hx-target="#dlg" { div { "Envoi des factures et rappels" br; small { (match &*st.courrier { Courrier::Essai => "Essai : aucun e-mail ne part".to_string(), Courrier::Absent => "Pas encore configuré".into(), Courrier::Smtp { adresse, .. } => format!("Depuis {adresse}") }) } } (ic("suite")) } }
+        div.g { button.r hx-get="/reglages/courriel" hx-target="#dlg" { div { "Envoi des factures et rappels" br; small { (match &*st.courrier { Courrier::Essai(None) => "Essai : aucun e-mail ne part".to_string(), Courrier::Essai(Some(s)) => format!("Essai, configuré avec {}", s.adresse), Courrier::Absent => "Pas encore configuré".into(), Courrier::Smtp(s) => format!("Depuis {}", s.adresse) }) } } (ic("suite")) } }
+        h2 { "Sauvegardes" }
+        div.g { @for (t, d, ok) in &sauvegardes { div.r { div { (t) } @if *ok { span.ok { (d) } } @else { span.att { (d) } } } } }
         h2 { "Planning des cours" }
         div.g {
             @for k in &cours { button.r hx-get={"/reglages/creneau?id=" (k.id)} hx-target="#dlg" { div { strong.an[!k.actif] { (JOURS[k.jour as usize - 1]) ", " (k.horaire()) } small { (k.titre()) ", " (k.lieu) @if !k.actif { ", retiré du planning" } } } (ic("suite")) } }
@@ -267,8 +290,13 @@ pub struct Essai {
 fn vue_test(st: &Etat, a: &str, e: Option<&str>) -> Markup {
     feuille("E-mails", Some("/reglages/courriel"), e, html! {
         @match &*st.courrier {
-            Courrier::Smtp { adresse, .. } => {
-                p.msg { "Les e-mails partent de " b { (adresse) } ". Les réponses vont à l'adresse de contact de l'association, si c'est un e-mail." }
+            Courrier::Essai(Some(s)) => {
+                p.msg { "Essai : aucun rappel ni facture ne part. Vous pouvez seulement vérifier la configuration, avec un test envoyé à " b { (s.adresse) } "." }
+                input type="hidden" name="a" value=(s.adresse);
+                button.p.esp { "Envoyer le test" }
+            }
+            Courrier::Smtp(s) => {
+                p.msg { "Les e-mails partent de " b { (s.adresse) } ". Les réponses vont à l'adresse de contact de l'association, si c'est un e-mail." }
                 div.g { (champ("a", "Envoyer un test à", a, "email", true)) }
                 button.p.esp { "Envoyer le test" }
             }
@@ -282,10 +310,9 @@ pub async fn courriel(State(st): State<Etat>, Extension(u): Extension<Utilisateu
 }
 pub async fn tester_courriel(State(st): State<Etat>, Form(f): Form<Essai>) -> Resultat {
     let Some(a) = super::utilisateurs::email_valable(&f.a) else { return Ok(a_corriger(vue_test(&st, &f.a, Some("Cette adresse e-mail n'est pas valable.")))) };
-    match crate::courrier::envoyer(&st, &a, "Test d'envoi", "Si vous lisez ce message, l'envoi des e-mails fonctionne.", None).await {
-        Ok(true) => Ok(aller("/reglages?m=courriel")),
-        Ok(false) => Ok(a_corriger(vue_test(&st, &a, Some("Essai : aucun e-mail ne part.")))),
-        Err(e) => Ok(a_corriger(vue_test(&st, &a, Some(&format!("L'envoi a échoué : {e:#}"))))),
+    match crate::courrier::tester(&st, &a).await {
+        Ok(()) => Ok(aller("/reglages?m=courriel")),
+        Err(e) => Ok(a_corriger(vue_test(&st, &a, Some(&format!("Le test n'est pas parti : {e:#}"))))),
     }
 }
 
@@ -409,6 +436,9 @@ fn libelle(action: &str, objet: &str) -> String {
         "renvoi" => return "E-mail renvoyé".into(),
         "envoi" => return "Facture envoyée par e-mail".into(),
         "export" => return "Export de la liste".into(),
+        "double_activee" => return "Double authentification activée".into(),
+        "double_codes" => return "Nouveaux codes de secours".into(),
+        "double_retiree" => return "Double authentification retirée".into(),
         "creation" => "Création",
         "modification" => "Modification",
         "validation" => "Validation",

@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gestion_asso::courrier::Courrier;
+use gestion_asso::courrier::{Courrier, Smtp};
 use gestion_asso::droits::{Action, ROUTES, Role, Utilisateur};
 use gestion_asso::{Etat, application, auth, demo, pages::{installation, utilisateurs}};
 use http_body_util::BodyExt;
@@ -33,10 +33,10 @@ struct Nav {
 }
 impl Nav {
     fn new(db: &PgPool) -> Nav {
-        Nav { app: application(Etat { db: db.clone(), cookie_sur: true, courrier: Default::default() }), db: db.clone(), cookie: String::new() }
+        Nav { app: application(Etat { db: db.clone(), cookie_sur: true, double_auth: false, courrier: Default::default() }), db: db.clone(), cookie: String::new() }
     }
     fn avec_courrier(&self, c: Courrier) -> Nav {
-        Nav { app: application(Etat { db: self.db.clone(), cookie_sur: true, courrier: std::sync::Arc::new(c) }), ..self.clone() }
+        Nav { app: application(Etat { db: self.db.clone(), cookie_sur: true, double_auth: false, courrier: std::sync::Arc::new(c) }), ..self.clone() }
     }
     async fn comme(&self, id: i64) -> Nav {
         let j = auth::ouvrir(&self.db, id).await.unwrap();
@@ -674,7 +674,7 @@ async fn rappels_et_factures_par_courriel(_: PgPoolOptions, o: PgConnectOptions)
     sqlx::query("UPDATE famille SET email = 'refuse@exemple.fr' WHERE id = $1").bind(roux.parse::<i64>().unwrap()).execute(&n.db).await.unwrap();
     let (port, recus) = boite().await;
     let transport = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous("127.0.0.1").port(port).build();
-    let vrai = n.avec_courrier(Courrier::Smtp { transport, adresse: "club@exemple.fr".parse().unwrap() });
+    let vrai = n.avec_courrier(Courrier::Smtp(Smtp { transport, adresse: "club@exemple.fr".parse().unwrap() }));
     assert_eq!(vrai.post("/rappels", &msg("b123456789abcdef0123456789abcdef")).await.vers, "/courriels?m=courriels");
     attendre(&n.db).await;
     {
@@ -700,7 +700,7 @@ async fn rappels_et_factures_par_courriel(_: PgPoolOptions, o: PgConnectOptions)
     // Arrêt en plein envoi : jamais renvoyé tout seul.
     sqlx::query("UPDATE courriel SET etat = 'en_cours'").execute(&n.db).await.unwrap();
     let avant = recus.lock().unwrap().len();
-    gestion_asso::courrier::reprendre(&Etat { db: n.db.clone(), cookie_sur: true, courrier: Default::default() }).await.unwrap();
+    gestion_asso::courrier::reprendre(&Etat { db: n.db.clone(), cookie_sur: true, double_auth: false, courrier: Default::default() }).await.unwrap();
     attendre(&n.db).await;
     assert_eq!(recus.lock().unwrap().len(), avant);
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM courriel WHERE etat <> 'echec'").await, 0);
@@ -751,4 +751,81 @@ async fn statistiques_et_exports(_: PgPoolOptions, o: PgConnectOptions) {
     assert!(n.post("/exports", &[&tout[..7], &[("format", "pdf")]].concat()).await.corps.starts_with("%PDF"));
     assert_eq!(n.post("/exports", &[&tout[..7], &[("colonne", "email"), ("format", "pdf")]].concat()).await.code, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'export'").await, 3);
+}
+
+#[sqlx::test]
+async fn double_authentification(_: PgPoolOptions, o: PgConnectOptions) {
+    use gestion_asso::double::{code, pas_actuel};
+    let n = pret(o).await;
+    let app = |f: bool| application(Etat { db: n.db.clone(), cookie_sur: true, double_auth: f, courrier: Default::default() });
+    let strict = Nav { app: app(true), cookie: String::new(), ..n.clone() };
+    let entrer = async || { let r = strict.post("/connexion", &[("email", demo::EMAIL), ("mdp", demo::MOT_DE_PASSE)]).await; Nav { cookie: r.cookie.unwrap(), ..strict.clone() } };
+    // Administrateur sans double authentification : rien d'autre n'est accessible.
+    let a = entrer().await;
+    for u in ["/", "/adherents", "/cheques", "/journal"] {
+        assert_eq!(a.get(u).await.vers, "/securite", "{u}");
+    }
+    assert_eq!(a.post("/reglages/lieu", &[("nom", "Pirate")]).await.vers, "/securite");
+    // Un simple compte Saisie n'y est pas obligé.
+    let s = Nav { app: app(true), ..n.comme(compte(&n.db, Role::Saisie, false).await).await };
+    assert_eq!(s.get("/adherents").await.code, StatusCode::OK);
+    // Activation.
+    let autre = entrer().await;
+    let vu = a.get("/securite").await.corps;
+    let cle: String = sqlx::query_scalar("SELECT totp_essai FROM utilisateur WHERE email = $1").bind(demo::EMAIL).fetch_one(&n.db).await.unwrap();
+    assert!(vu.contains("<svg") && vu.contains(&cle[..4]));
+    assert_eq!(a.post("/securite", &[("code", "000")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let p = pas_actuel();
+    let r = a.post("/securite", &[("code", &code(&cle, p))]).await;
+    let secours: Vec<String> = r.corps.split("<li>").skip(1).map(|x| x[..11].to_string()).collect();
+    assert_eq!(secours.len(), 8, "{}", r.corps);
+    assert_eq!(a.get("/").await.code, StatusCode::OK);
+    assert_eq!(autre.get("/").await.vers, "/connexion", "l'autre session, ouverte sans code, est fermée");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE details::text ILIKE '%' || (SELECT totp FROM utilisateur WHERE totp IS NOT NULL) || '%'").await, 0);
+    // Connexion suivante : le mot de passe seul n'ouvre rien.
+    let b = entrer().await;
+    assert_eq!(b.get("/adherents").await.vers, "/connexion/code");
+    assert_eq!(b.get("/securite").await.vers, "/connexion/code");
+    assert_eq!(b.post("/securite/desactiver", &[("code", "1")]).await.vers, "/connexion/code");
+    assert_eq!(b.post("/connexion/code", &[("code", &code(&cle, p))]).await.code, StatusCode::UNPROCESSABLE_ENTITY, "code déjà utilisé");
+    assert_eq!(b.post("/connexion/code", &[("code", &code(&cle, p + 1))]).await.vers, "/");
+    assert_eq!(b.get("/adherents").await.code, StatusCode::OK);
+    // Code de secours : une seule fois.
+    let c = entrer().await;
+    assert_eq!(c.post("/connexion/code", &[("code", &secours[0].to_uppercase())]).await.vers, "/");
+    let d = entrer().await;
+    assert_eq!(d.post("/connexion/code", &[("code", &secours[0])]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    for _ in 0..5 {
+        d.post("/connexion/code", &[("code", "123456")]).await;
+    }
+    assert!(d.post("/connexion/code", &[("code", &secours[1])]).await.corps.contains("Trop d'essais"));
+    assert_eq!(b.post("/securite/desactiver", &[("code", &secours[1])]).await.code, StatusCode::FORBIDDEN, "obligatoire pour ce rôle");
+    // Un nouveau mot de passe ne contourne pas le code. Seul un autre administrateur réinitialise.
+    let id = nombre(&n.db, "SELECT id FROM utilisateur WHERE totp IS NOT NULL").await;
+    let url = format!("/utilisateurs/{id}/double");
+    assert_eq!(b.post(&url, &[]).await.code, StatusCode::NOT_FOUND, "pas sur soi-même");
+    let r = b.post(&format!("/utilisateurs/{id}/invitation"), &[]).await;
+    let lien = r.corps.split("/invitation/").nth(1).unwrap()[..64].to_string();
+    let r = strict.post(&format!("/invitation/{lien}"), &[("mdp", "un-nouveau-mot-de-passe"), ("mdp2", "un-nouveau-mot-de-passe")]).await;
+    let e = Nav { cookie: r.cookie.unwrap(), ..strict.clone() };
+    assert_eq!(e.get("/").await.vers, "/connexion/code");
+    let collegue = n.comme(compte(&n.db, Role::Admin, false).await).await;
+    assert_eq!(collegue.post(&url, &[]).await.vers, "/utilisateurs?m=double");
+    assert_eq!(e.get("/").await.vers, "/connexion");
+}
+
+#[sqlx::test]
+async fn sauvegarde_en_panne_signalee(o: PgPoolOptions, c: PgConnectOptions) {
+    let n = pret(c.clone()).await;
+    let proprio = o.connect_with(c).await.unwrap();
+    assert!(!n.get("/").await.corps.contains("Sauvegarde à vérifier"), "installation du jour");
+    sqlx::query("UPDATE utilisateur SET cree_le = now() - interval '3 days'").execute(&proprio).await.unwrap();
+    assert!(n.get("/").await.corps.contains("Sauvegarde à vérifier"));
+    sqlx::query("INSERT INTO sauvegarde (locale, distante) VALUES (true, true)").execute(&proprio).await.unwrap();
+    assert!(!n.get("/").await.corps.contains("Sauvegarde à vérifier"));
+    sqlx::query("UPDATE sauvegarde SET le = now() - interval '2 days'").execute(&proprio).await.unwrap();
+    sqlx::query("INSERT INTO sauvegarde (locale, distante, message) VALUES (true, false, 'NAS éteint')").execute(&proprio).await.unwrap();
+    assert!(n.get("/").await.corps.contains("Copie sur le NAS"));
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    assert!(!saisie.get("/").await.corps.contains("Sauvegarde à vérifier"));
 }

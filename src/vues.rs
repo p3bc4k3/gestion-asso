@@ -86,6 +86,7 @@ fn message(code: &str) -> Option<&'static str> {
         "retire" => "Validation retirée",
         "sante" => "Informations de santé enregistrées",
         "compte" => "Compte enregistré",
+        "double" => "Double authentification réinitialisée",
         "tarifs" => "Tarifs enregistrés",
         "lieu" => "Lieu ajouté",
         "facture" => "Facture créée",
@@ -150,6 +151,7 @@ impl<'a> Cadre<'a> {
                         (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))
                         (lien("journal", "/journal", "journal", "Journal", "d", Action::Administrer))
                         (lien("plus", "/plus", "plus", "Plus", "m", Action::Compte))
+                        a.d.discret href="/securite" { "Sécurité" }
                         form.d.sortie method="post" action="/deconnexion" { button { "Se déconnecter" } }
                     }
                     main { (contenu) }

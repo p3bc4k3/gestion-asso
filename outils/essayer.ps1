@@ -35,7 +35,7 @@ if ($Zero) {
 }
 
 Write-Host "Préparation du logiciel. La première fois, comptez plusieurs minutes."
-docker compose build app
+docker compose build
 if ($LASTEXITCODE -ne 0) { Arreter "La construction a échoué. Copiez les dernières lignes ci-dessus." }
 docker compose up -d --wait base
 if ($LASTEXITCODE -ne 0) { Arreter "La base de données n'a pas démarré. Copiez les dernières lignes ci-dessus." }
@@ -45,11 +45,18 @@ docker compose up -d
 if ($LASTEXITCODE -ne 0) { Arreter "Le démarrage a échoué. Si le port $port est déjà pris, changez PORT dans le fichier .env puis relancez." }
 
 $adresse = "http://localhost:$port"
+Write-Host "Attente du démarrage..."
 $pret = $false
-for ($i = 0; $i -lt 30 -and -not $pret; $i++) {
-    try { $pret = (Invoke-WebRequest "$adresse/sante-service" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 } catch { Start-Sleep 1 }
+for ($i = 0; $i -lt 40 -and -not $pret; $i++) {
+    # Adresse directe et sans proxy : sous Windows, « localhost » peut répondre trop lentement pour ce contrôle.
+    & curl.exe --silent --fail --noproxy "*" --max-time 10 --output NUL "http://127.0.0.1:$port/sante-service"
+    if ($LASTEXITCODE -eq 0) { $pret = $true } else { Start-Sleep 1 }
 }
-if (-not $pret) { docker compose logs --tail 30 app; Arreter "Le logiciel ne répond pas. Copiez les lignes ci-dessus." }
+if (-not $pret) {
+    docker compose ps
+    docker compose logs --tail 30 app
+    Arreter "Le contrôle automatique n'a pas abouti. Essayez d'ouvrir $adresse dans votre navigateur. Si la page ne s'affiche pas, copiez les lignes ci-dessus."
+}
 
 Write-Host "`nC'est prêt : $adresse" -ForegroundColor Green
 Write-Host "E-mail       : demo@exemple.fr"

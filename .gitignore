@@ -1,3 +1,4 @@
 target/
 .env
 sauvegardes/
+cle-privee*

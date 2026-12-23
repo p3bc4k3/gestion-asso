@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         Some("acces") => {
             let email = std::env::args().nth(2).context("indiquez l'adresse e-mail du compte")?;
             let jeton = utilisateurs::lien_de_secours(&db, &email).await?;
-            println!("À ouvrir à la suite de l'adresse de votre site (valable 7 jours, une seule fois) :\n\n  /invitation/{jeton}\n");
+            println!("À ouvrir à la suite de l'adresse de votre site (valable 7 jours, une seule fois). La double authentification de ce compte est à refaire :\n\n  /invitation/{jeton}\n");
             return Ok(());
         }
         Some(a) => anyhow::bail!("commande inconnue : {a}"),
@@ -28,7 +28,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let cookie_sur = std::env::var("ESSAI_LOCAL").as_deref() != Ok("1");
     let courrier = std::sync::Arc::new(courrier::Courrier::depuis_env(!cookie_sur)?);
-    let etat = Etat { db, cookie_sur, courrier };
+    let etat = Etat { db, cookie_sur, double_auth: cookie_sur, courrier };
     courrier::reprendre(&etat).await?;
     let adresse = std::env::var("ADRESSE").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let ecoute = tokio::net::TcpListener::bind(&adresse).await?;

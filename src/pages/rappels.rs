@@ -69,7 +69,7 @@ async fn tries(st: &Etat, c: &Contexte) -> sqlx::Result<Vec<Adherent>> {
 }
 pub fn avis(st: &Etat) -> Markup {
     html! { @match &*st.courrier {
-        Courrier::Essai => p.msg.att { "Essai : les e-mails sont préparés et affichés, mais aucun ne part." },
+        Courrier::Essai(_) => p.msg.att { "Essai : les e-mails sont préparés et affichés, mais aucun ne part." },
         Courrier::Absent => p.msg.att { "L'envoi d'e-mails n'est pas encore configuré sur le serveur. La marche à suivre est dans la notice (README)." },
         _ => {}
     } }
