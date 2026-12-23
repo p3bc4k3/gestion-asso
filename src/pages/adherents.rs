@@ -6,20 +6,24 @@ use chrono::NaiveDate;
 use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use sqlx::types::Json;
+use std::collections::BTreeMap;
 
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::{Situation, Tarif, age, age_saison, euros, normaliser, trouve};
+use crate::metier::{Situation, Tarif, age, age_saison, euros, lignes_licence, normaliser, trouve};
 use crate::vues::{Cadre, aller, choix, date, feuille, ic, info, initiales, retour};
 use crate::{Etat, journal};
 
 #[derive(Clone, sqlx::FromRow)]
 pub struct Categorie {
+    pub id: i64,
     pub nom: String,
     pub age_min: i32,
     pub age_max: i32,
     pub cours: String,
     pub tarif_reduit: bool,
+    pub licence_offerte: bool,
 }
 
 /// Réglages utiles aux écrans d'adhérents, lus une fois par demande.
@@ -31,11 +35,15 @@ pub struct Contexte {
     pub grades: Vec<String>,
     pub grades_reduits: Vec<String>,
     pub federations: Vec<String>,
+    pub prix: BTreeMap<String, i64>,
     pub categories: Vec<Categorie>,
     pub lieux: Vec<(i64, String)>,
 }
 impl Contexte {
     pub async fn charger(db: &PgPool) -> sqlx::Result<Contexte> {
+        Self::lire(&mut *db.acquire().await?).await
+    }
+    pub async fn lire(db: &mut sqlx::PgConnection) -> sqlx::Result<Contexte> {
         #[derive(sqlx::FromRow)]
         struct Rangee {
             id: i64,
@@ -46,8 +54,9 @@ impl Contexte {
             grades: Vec<String>,
             grades_reduits: Vec<String>,
             federations: Vec<String>,
+            prix_licences: Json<BTreeMap<String, i64>>,
         }
-        let r: Rangee = sqlx::query_as("SELECT s.*, r.grades, r.grades_reduits, r.federations FROM reglages r JOIN saison s ON s.id = r.saison_id").fetch_one(db).await?;
+        let r: Rangee = sqlx::query_as("SELECT s.*, r.grades, r.grades_reduits, r.federations FROM reglages r JOIN saison s ON s.id = r.saison_id").fetch_one(&mut *db).await?;
         Ok(Contexte {
             saison_id: r.id,
             saison: r.libelle,
@@ -56,8 +65,9 @@ impl Contexte {
             grades: r.grades,
             grades_reduits: r.grades_reduits,
             federations: r.federations,
-            categories: sqlx::query_as("SELECT nom, age_min, age_max, cours, tarif_reduit FROM categorie ORDER BY age_min").fetch_all(db).await?,
-            lieux: sqlx::query_as("SELECT id, nom FROM lieu ORDER BY id").fetch_all(db).await?,
+            prix: r.prix_licences.0,
+            categories: sqlx::query_as("SELECT id, nom, age_min, age_max, cours, tarif_reduit, licence_offerte FROM categorie ORDER BY age_min").fetch_all(&mut *db).await?,
+            lieux: sqlx::query_as("SELECT id, nom FROM lieu ORDER BY id").fetch_all(&mut *db).await?,
         })
     }
     pub fn categorie(&self, naissance: NaiveDate) -> Option<&Categorie> {
@@ -71,6 +81,14 @@ impl Contexte {
             .map(|c| c.nom.clone())
             .or_else(|| self.grades_reduits.iter().find(|g| *g == grade).map(|g| format!("ceinture {}", g.to_lowercase())));
         Situation { reduit, fratrie, pass }
+    }
+    /// Licences proposées par l'association.
+    pub fn licences(&self) -> Vec<String> {
+        if self.federations.is_empty() { vec!["Licence".into()] } else { self.federations.clone() }
+    }
+    pub fn lignes_licence(&self, naissance: NaiveDate, federation: &str, offerte: bool) -> Vec<(String, i64)> {
+        let offerte = offerte || self.categorie(naissance).is_some_and(|c| c.licence_offerte);
+        lignes_licence(federation, self.prix.get(federation).copied().unwrap_or(0), offerte)
     }
     pub fn cours(&self) -> Vec<&str> {
         let mut v: Vec<&str> = vec![];
@@ -111,22 +129,33 @@ pub struct Adherent {
     pub pass_code: Option<String>,
     pub doc_type: Option<String>,
     pub doc_le: Option<NaiveDate>,
+    pub federation: Option<String>,
+    pub licence_offerte: Option<bool>,
     pub licence: Option<String>,
     pub licence_numero: Option<String>,
     pub licence_le: Option<NaiveDate>,
     pub du: i64,
+    pub paye: i64,
 }
 pub const ADHERENT: &str = "SELECT p.id, p.famille_id, p.nom, p.prenom, p.naissance, p.sexe, p.grade, p.tel, p.version,
   f.responsable, f.tel1, f.tel2, f.email, f.adresse, f.code_postal, f.ville,
-  a.id AS adhesion_id, a.lieu_id, l.nom AS lieu, a.fratrie, a.reglement, a.droit_image, a.pass_code, a.doc_type, a.doc_le, a.licence, a.licence_numero, a.licence_le,
-  coalesce((SELECT sum(centimes) FROM adhesion_ligne x WHERE x.adhesion_id = a.id), 0)::bigint AS du
+  a.id AS adhesion_id, a.lieu_id, l.nom AS lieu, a.fratrie, a.reglement, a.droit_image, a.pass_code, a.doc_type, a.doc_le, a.federation, a.licence_offerte, a.licence, a.licence_numero, a.licence_le,
+  coalesce((SELECT sum(centimes) FROM adhesion_ligne x WHERE x.adhesion_id = a.id), 0)::bigint AS du,
+  coalesce((SELECT sum(x.centimes) FROM affectation x JOIN reglement r ON r.id = x.reglement_id WHERE x.adhesion_id = a.id AND r.etat NOT IN ('annule','rejete')), 0)::bigint AS paye
   FROM personne p JOIN famille f ON f.id = p.famille_id
   LEFT JOIN adhesion a ON a.personne_id = p.id AND a.saison_id = $1
   LEFT JOIN lieu l ON l.id = a.lieu_id";
 
 impl Adherent {
     pub fn complet(&self) -> bool {
-        self.reglement == Some(true) && self.doc_type.is_some()
+        self.reglement == Some(true) && self.doc_type.is_some() && self.reste() <= 0
+    }
+    /// Négatif : trop-perçu.
+    pub fn reste(&self) -> i64 {
+        self.du - self.paye
+    }
+    pub fn pass(&self) -> bool {
+        self.pass_code.as_deref().is_some_and(|p| !p.is_empty())
     }
     pub fn cle(&self) -> String {
         normaliser(&format!("{} {}", self.nom, self.prenom))
@@ -158,6 +187,7 @@ pub struct Filtre {
     pub lieu: String,
     pub licence: String,
     pub dossier: String,
+    pub paiement: String,
     pub tri: String,
     pub inverse: String,
     #[serde(skip_serializing)]
@@ -170,11 +200,11 @@ impl Filtre {
         let v: Vec<(&str, &String)> = f.paires().into_iter().filter(|p| !p.1.is_empty()).collect();
         format!("/adherents?{}", serde_html_form::to_string(&v).unwrap_or_default())
     }
-    fn paires(&self) -> [(&'static str, &String); 8] {
-        [("q", &self.q), ("cours", &self.cours), ("categorie", &self.categorie), ("lieu", &self.lieu), ("licence", &self.licence), ("dossier", &self.dossier), ("tri", &self.tri), ("inverse", &self.inverse)]
+    fn paires(&self) -> [(&'static str, &String); 9] {
+        [("q", &self.q), ("cours", &self.cours), ("categorie", &self.categorie), ("lieu", &self.lieu), ("licence", &self.licence), ("dossier", &self.dossier), ("paiement", &self.paiement), ("tri", &self.tri), ("inverse", &self.inverse)]
     }
     fn actifs(&self) -> usize {
-        [&self.categorie, &self.lieu, &self.licence, &self.dossier].iter().filter(|x| !x.is_empty()).count()
+        [&self.categorie, &self.lieu, &self.licence, &self.dossier, &self.paiement].iter().filter(|x| !x.is_empty()).count()
     }
     fn garde(&self, a: &Adherent, c: &Contexte) -> bool {
         let cat = c.categorie(a.naissance);
@@ -184,6 +214,7 @@ impl Filtre {
             && egal(&self.categorie, cat.map(|c| c.nom.as_str()))
             && egal(&self.lieu, a.lieu.as_deref())
             && egal(&self.licence, Some(if a.licence.is_some() { "oui" } else { "non" }))
+            && egal(&self.paiement, Some(if a.reste() <= 0 { "regle" } else { "reste" }))
             && egal(&self.dossier, Some(if a.complet() { "complet" } else { "incomplet" }))
     }
 }
@@ -257,7 +288,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
             @for k in c.cours() { a href=(f.lien(|x| x.cours = k.into())) aria-current=[(f.cours == k).then_some("true")] { (k) } }
         }
         div #liste {
-            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.lieu.clear(); x.licence.clear(); x.dossier.clear(); })) { "Effacer les filtres" } } }
+            div.cnt { span { (l.len()) " adhérent" @if l.len() > 1 { "s" } } @if f.actifs() > 0 { a.t href=(f.lien(|x| { x.categorie.clear(); x.lieu.clear(); x.licence.clear(); x.dossier.clear(); x.paiement.clear(); })) { "Effacer les filtres" } } }
             @if l.is_empty() { div.g { p.empty { "Aucun adhérent trouvé" } } }
             @for (t, g) in &groupes {
                 @if let Some(t) = t { div.gh { (t) span { (g.len()) } } }
@@ -274,7 +305,7 @@ fn ligne(a: &Adherent, c: &Contexte, modif: bool) -> Markup {
             summary.r {
                 (initiales(&a.prenom, &a.nom))
                 div { strong { (a.prenom) " " (a.nom) } small { (age(auj(), a.naissance)) " ans" @if let Some(l) = &a.lieu { ", " (l) } } }
-                span.e { @if a.complet() { span.ok { "Complet" } } @else { span.att { "À compléter" } } }
+                span.e { @if a.complet() { span.ok { "Complet" } } @else if a.reste() > 0 { span.att { (euros(a.reste())) } } @else { span.att { "À compléter" } } }
                 (ic("suite"))
             }
             dl.kv {
@@ -284,6 +315,7 @@ fn ligne(a: &Adherent, c: &Contexte, modif: bool) -> Markup {
                 (kv("Adresse", &format!("{} {} {}", a.adresse, a.code_postal, a.ville)))
                 (kv("Catégorie", c.categorie(a.naissance).map_or("", |k| &k.nom)))
                 (kv("Grade", &a.grade))
+                dt { "Paiement" } dd { a.t href={"/adherents/" (a.id) "?onglet=paiements"} { (solde(a)) } }
                 dt { "Licence" } dd { (etat_validation(a, "licences", modif)) }
                 dt { "Certificat" } dd { (etat_validation(a, "documents", modif)) }
             }
@@ -292,6 +324,16 @@ fn ligne(a: &Adherent, c: &Contexte, modif: bool) -> Markup {
                 a href={"/adherents/" (a.id)} { (ic("fiche")) "Fiche" }
                 @if modif { button hx-get={"/adherents/" (a.id) "/modifier"} hx-target="#dlg" { (ic("crayon")) "Modifier" } }
             }
+        }
+    }
+}
+
+pub fn solde(a: &Adherent) -> Markup {
+    html! {
+        @match a.reste() {
+            0 => span.ok { "Réglé" },
+            r if r < 0 => span.att { "Trop-perçu " (euros(-r)) },
+            r => span.att { "Reste " (euros(r)) },
         }
     }
 }
@@ -326,6 +368,7 @@ pub async fn filtres(State(st): State<Etat>, Query(f): Query<Filtre>) -> Resulta
             div.g {
                 (choix("categorie", "Catégorie", &f.categorie, &o(cats)))
                 (choix("lieu", "Lieu", &f.lieu, &o(lieux)))
+                (choix("paiement", "Paiement", &f.paiement, &o(vec![("regle", "Réglé"), ("reste", "Reste à régler")])))
                 (choix("licence", "Licence", &f.licence, &o(vec![("oui", "Validée"), ("non", "À valider")])))
                 (choix("dossier", "Dossier", &f.dossier, &o(vec![("complet", "Complet"), ("incomplet", "À compléter")])))
             }
@@ -346,12 +389,14 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let onglet = o.onglet.as_deref().unwrap_or("infos");
     let cat = c.categorie(a.naissance);
     let famille: Vec<Adherent> = sqlx::query_as(&format!("{ADHERENT} WHERE p.famille_id = $2 AND p.id <> $3 ORDER BY p.naissance")).bind(c.saison_id).bind(a.famille_id).bind(id).fetch_all(&st.db).await?;
-    let lignes: Vec<(String, i64)> = sqlx::query_as("SELECT libelle, centimes FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY id").bind(a.adhesion_id).fetch_all(&st.db).await?;
     let saisons: Vec<(String, String, Option<String>)> =
         sqlx::query_as("SELECT s.libelle, l.nom, a.licence FROM adhesion a JOIN saison s ON s.id = a.saison_id JOIN lieu l ON l.id = a.lieu_id WHERE a.personne_id = $1 ORDER BY s.annee DESC").bind(id).fetch_all(&st.db).await?;
     let url = format!("/adherents/{id}");
     let nom = format!("{} {}", a.prenom, a.nom);
     let ans = age(auj(), a.naissance);
+    let paiements = if onglet == "paiements" { super::paiements::onglet(&st, &c, &a, modif).await? } else { html! {} };
+    let (venues, derniere): (i64, Option<NaiveDate>) =
+        sqlx::query_as("SELECT count(*), max(s.le) FROM presence p JOIN seance s ON s.id = p.seance_id WHERE p.personne_id = $1 AND s.le >= make_date($2, 7, 1)").bind(id).bind(c.annee).fetch_one(&st.db).await?;
     let cadre = Cadre::charger(&st, &u, "adherents", o.m).await?;
     Ok(cadre.page(&nom, html! {
         (retour("/adherents", "Adhérents"))
@@ -363,17 +408,10 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
         } }
         @if a.adhesion_id.is_none() && modif { button.p.esp hx-get={(url) "/reinscrire"} hx-target="#dlg" { "Réinscrire pour " (c.saison) } }
         div.seg.esp role="group" aria-label="Partie de la fiche" {
-            @for (k, t) in [("infos", "Infos"), ("cotisation", "Cotisation"), ("dossier", "Dossier")] { a href={(url) "?onglet=" (k)} aria-current=[(onglet == k).then_some("true")] { (t) } }
+            @for (k, t) in [("infos", "Infos"), ("paiements", "Paiements"), ("dossier", "Dossier")] { a href={(url) "?onglet=" (k)} aria-current=[(onglet == k).then_some("true")] { (t) } }
         }
         @match onglet {
-            "cotisation" => {
-                h2 { "Cotisation " (c.saison) }
-                div.g {
-                    @for (t, m) in &lignes { div.r { div { (t) } span.num { (euros(*m)) } } }
-                    @if lignes.is_empty() { p.empty { "Pas d'inscription cette saison" } } @else { div.r { div { strong { "Total" } } b.num { (euros(a.du)) } } }
-                }
-                p.foot { "Les règlements arriveront dans la prochaine version." }
-            }
+            "paiements" => { (paiements) }
             "dossier" => {
                 @if a.adhesion_id.is_some() {
                     h2 { "Dossier " (c.saison) }
@@ -408,6 +446,7 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
                     (info("Naissance", html! { (date(a.naissance)) }))
                     (info("Sexe", html! { (match a.sexe.as_str() { "F" => "Féminin", "M" => "Masculin", _ => "" }) }))
                     (info("Catégorie", html! { (cat.map_or("", |k| &k.nom)) }))
+                    (info("Cours suivis", html! { (venues) @if let Some(d) = derniere { ", dernier le " (date(d)) } }))
                     @if !c.grades.is_empty() { (info("Grade", html! { (a.grade) })) }
                 }
                 @if modif { button.t.esp hx-get={(url) "/modifier"} hx-target="#dlg" { (ic("crayon")) "Modifier les informations" } }

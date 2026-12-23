@@ -1,7 +1,10 @@
 pub mod accueil;
 pub mod adherents;
+pub mod cheques;
 pub mod connexion;
 pub mod installation;
+pub mod paiements;
+pub mod presences;
 pub mod reglages;
 pub mod saisie;
 pub mod utilisateurs;

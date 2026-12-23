@@ -1,4 +1,6 @@
 ﻿# Lance le logiciel sur cet ordinateur avec des données fictives. Peut être relancé sans risque.
+# Avec -Zero : efface d'abord les données de l'essai, après confirmation.
+param([switch]$Zero)
 Set-Location (Split-Path $PSScriptRoot)
 
 function Arreter($message) { Write-Host "`n$message" -ForegroundColor Red; exit 1 }
@@ -24,6 +26,13 @@ if (-not (Select-String -Path .env -Pattern '^ESSAI_LOCAL=1' -Quiet)) {
 $port = 8080
 $ligne = Select-String -Path .env -Pattern '^PORT=(\d+)'
 if ($ligne) { $port = $ligne.Matches[0].Groups[1].Value }
+
+if ($Zero) {
+    $reponse = Read-Host "Toutes les données de cet essai seront effacées et remplacées par des données fictives neuves. Tapez OUI"
+    if ($reponse -ne 'OUI') { Arreter "Annulé. Rien n'a été effacé." }
+    docker compose down -v
+    if ($LASTEXITCODE -ne 0) { Arreter "L'effacement a échoué. Copiez les dernières lignes ci-dessus." }
+}
 
 Write-Host "Préparation du logiciel. La première fois, comptez plusieurs minutes."
 docker compose build app

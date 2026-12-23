@@ -1,15 +1,15 @@
 # Gestion d'association
 
-Adhérents, familles, tarifs, licences, certificats et réinscriptions, depuis un téléphone ou un ordinateur.
+Adhérents, familles, tarifs, paiements, chèques, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.1, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
+> **Version 0.2, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
 
 ## Essayer avec des données fictives
 
 Il faut [Docker](https://docs.docker.com/engine/install/).
 
-**Windows** : installer Docker Desktop, puis double-cliquer sur `Essayer.cmd`.
+**Windows** : installer Docker Desktop, puis double-cliquer sur `Essayer.cmd`. `Recommencer.cmd` efface l'essai et repart de données fictives neuves.
 
 **Linux** :
 
@@ -41,12 +41,12 @@ La base de données n'est jamais accessible de l'extérieur.
 | Rôle | Peut faire |
 |---|---|
 | Administrateur | Tout, dont les comptes, les tarifs et le journal |
-| Trésorier | Comme Saisie pour l'instant ; les règlements arriveront ensuite |
-| Saisie | Adhérents, licences et certificats |
+| Trésorier | Adhérents, licences, certificats, paiements, dépôt et rejet des chèques |
+| Saisie | Adhérents, licences, certificats, présences ; enregistrer et annuler un paiement |
 | Lecture | Consulter |
-| Professeur | Réservé aux présences, à venir |
+| Professeur | Faire l'appel, voir téléphone et santé des participants |
 
-Les informations de santé sont réservées aux administrateurs et aux comptes « Saisie » autorisés ; chaque consultation est notée au journal.
+Les informations de santé sont réservées aux administrateurs et aux comptes « Saisie » autorisés, et aux professeurs pour l'appel ; chaque consultation est notée au journal.
 
 ## Sauvegarder et restaurer
 

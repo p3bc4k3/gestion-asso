@@ -34,6 +34,9 @@ pub fn ic(n: &str) -> Markup {
         "ok" => r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#,
         "tel" => r#"<path d="M5 3h4l2 5-2.5 1.5a11 11 0 006 6L16 13l5 2v4a2 2 0 01-2 2A16 16 0 013 5a2 2 0 012-2z"/>"#,
         "fiche" => r#"<rect x="4" y="3" width="16" height="18" rx="3"/><circle cx="12" cy="10" r="2.5"/><path d="M8 17c.5-2 2-3 4-3s3.5 1 4 3"/>"#,
+        "suivant" => r#"<path d="M9 5l7 7-7 7"/>"#,
+        "presences" => r#"<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4M9 15.5l2 2 4-4"/>"#,
+        "cheques" => r#"<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h7M6 14h4M15 14.5l1.5-1.5 1.5 1.5"/>"#,
         "crayon" => r#"<path d="M4 20l1-5L16 4l4 4L9 19z"/>"#,
         "ajouter" => r#"<path d="M12 5v14M5 12h14"/>"#,
         "reglages" => r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>"#,
@@ -81,6 +84,14 @@ fn message(code: &str) -> Option<&'static str> {
         "compte" => "Compte enregistré",
         "tarifs" => "Tarifs enregistrés",
         "lieu" => "Lieu ajouté",
+        "paye" => "Paiement enregistré",
+        "annule" => "Paiement annulé",
+        "rejete" => "Chèque marqué rejeté",
+        "mois" => "Mois de dépôt changé",
+        "recalcule" => "Montant recalculé",
+        "depot" => "Dépôt enregistré",
+        "encaisse" => "Chèques encaissés",
+        "creneau" => "Planning enregistré",
         "saison" => "Nouvelle saison ouverte",
         _ => return None,
     })
@@ -104,7 +115,7 @@ impl<'a> Cadre<'a> {
     }
     pub fn page(self, titre: &str, contenu: Markup) -> Markup {
         let lien = |cle: &str, href: &str, icone: &str, t: &str, classe: &str, a: Action| {
-            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
+            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
             html! { @if self.u.peut(a) { a class=(classe) href=(href) aria-current=[ici.then_some("page")] { (ic(icone)) (t) } } }
         };
         html! {
@@ -116,7 +127,9 @@ impl<'a> Cadre<'a> {
                         b { (self.association) }
                         (lien("accueil", "/", "accueil", "Accueil", "", Action::Compte))
                         (lien("adherents", "/adherents", "gens", "Adhérents", "", Action::VoirAdherents))
-                        (lien("validations", "/validations/licences", "licence", "Licences", "", Action::ModifierAdherents))
+                        (lien("presences", "/presences", "presences", "Présences", "", Action::Presences))
+                        (lien("cheques", "/cheques", "cheques", "Chèques", "", Action::ModifierAdherents))
+                        (lien("validations", "/validations/licences", "licence", "Licences", "d", Action::ModifierAdherents))
                         (lien("reinscriptions", "/reinscriptions", "revenir", "Réinscriptions", "d", Action::ModifierAdherents))
                         (lien("utilisateurs", "/utilisateurs", "cle", "Comptes", "d", Action::Administrer))
                         (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))

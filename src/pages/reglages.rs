@@ -1,31 +1,45 @@
 use axum::extract::{Extension, Query, State};
 use axum::response::IntoResponse;
-use axum::Form;
+use axum_extra::extract::Form;
 use chrono::{DateTime, Local, Utc};
 use maud::{Markup, html};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::adherents::Contexte;
+use super::adherents::{ADHERENT, Adherent, Categorie, Contexte};
+use super::presences::planning;
+use super::saisie::recalculer;
 use crate::droits::Utilisateur;
 use crate::erreurs::Resultat;
-use crate::metier::{Tarif, centimes, euros};
+use crate::metier::{JOURS, centimes, euros};
 use crate::vues::{Cadre, Msg, a_corriger, aller, champ, coche, feuille, ic};
 use crate::{Etat, journal};
 
 pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Query(q): Query<Msg>) -> Resultat {
     let c = Contexte::charger(&st.db).await?;
     let cadre = Cadre::charger(&st, &u, "reglages", q.m).await?;
+    let cours = planning(&st.db).await?;
+    let pour = |v: Vec<String>| if v.is_empty() { "Personne pour l'instant".to_string() } else { format!("Pour : {}", v.join(", ")) };
+    let offertes: Vec<String> = c.categories.iter().filter(|k| k.licence_offerte).map(|k| k.nom.clone()).collect();
+    let reduits: Vec<String> = c.categories.iter().filter(|k| k.tarif_reduit).map(|k| k.nom.clone()).chain(c.grades_reduits.iter().map(|g| format!("ceinture {}", g.to_lowercase()))).collect();
     let l = |t: &str, m: i64| html! { div.r { div { (t) } span.num { (euros(m)) } } };
     Ok(cadre.page("Réglages", html! {
         h1 { "Réglages" }
         h2 { "Tarifs " (c.saison) }
         div.g {
-            (l("Cotisation", c.tarif.base)) (l("Tarif réduit", c.tarif.reduit)) (l("Remise fratrie", c.tarif.fratrie)) (l("Pass'Sport", c.tarif.pass)) (l("Montant minimum", c.tarif.plancher))
-            div.r { div { "Remise fratrie cumulable" } span { (if c.tarif.cumul_fratrie { "Oui" } else { "Non" }) } }
+            (l("Cotisation", c.tarif.base))
+            @for f in c.licences() { @let p = c.prix.get(&f).copied().unwrap_or(0); div.r { div { @if f != "Licence" { "Licence " } (f) @if p > 0 { br; small { "Cotisation + licence : " (euros(c.tarif.base + p)) } } } span.num { @if p > 0 { (euros(p)) } @else { span.sub { "Comprise" } } } } }
+            div.r { div { "Licence offerte" br; small { (pour(offertes)) } } }
+            div.r { div { "Tarif réduit" br; small { (pour(reduits)) } } span.num { (euros(c.tarif.reduit)) } }
+            div.r { div { "Remise fratrie" br; small { (if c.tarif.cumul_fratrie { "Cumulable" } else { "Non cumulable" }) } } span.num { (euros(c.tarif.fratrie)) } }
+            (l("Pass'Sport", c.tarif.pass)) (l("Montant minimum", c.tarif.plancher))
             button.r.t hx-get="/reglages/tarifs" hx-target="#dlg" { "Modifier les tarifs" }
         }
-        p.foot { "Un changement s'applique aux prochaines inscriptions, pas à celles déjà enregistrées." }
+        h2 { "Planning des cours" }
+        div.g {
+            @for k in &cours { button.r hx-get={"/reglages/creneau?id=" (k.id)} hx-target="#dlg" { div { strong.an[!k.actif] { (JOURS[k.jour as usize - 1]) ", " (k.horaire()) } small { (k.titre()) ", " (k.lieu) @if !k.actif { ", retiré du planning" } } } (ic("suite")) } }
+            button.r.t hx-get="/reglages/creneau" hx-target="#dlg" { "Ajouter un cours" }
+        }
         h2 { "Lieux" }
         div.g { @for (_, n) in &c.lieux { div.r { div { (n) } } } button.r.t hx-get="/reglages/lieu" hx-target="#dlg" { "Ajouter un lieu" } }
         h2 { "Catégories" }
@@ -44,31 +58,99 @@ pub struct Tarifs {
     pass: String,
     plancher: String,
     cumul: Option<String>,
+    fed: Vec<String>,
+    prix: Vec<String>,
+    reduit_cat: Vec<i64>,
+    reduit_grade: Vec<String>,
+    offerte_cat: Vec<i64>,
+    appliquer: Option<String>,
 }
 fn montant(c: i64) -> String {
     let c = c.abs();
     if c % 100 == 0 { (c / 100).to_string() } else { format!("{},{:02}", c / 100, c % 100) }
 }
-fn vue_tarifs(t: &Tarifs, e: Option<&str>) -> Markup {
+fn ages(k: &Categorie) -> String {
+    if k.age_max < 100 { format!("{} à {} ans", k.age_min, k.age_max) } else { format!("{} ans et plus", k.age_min) }
+}
+fn vue_tarifs(t: &Tarifs, c: &Contexte, e: Option<&str>) -> Markup {
+    let basculer = |nom: &str, valeur: &str, libelle: &str, detail: &str, oui: bool| html! { label.f { span { (libelle) @if !detail.is_empty() { br; small { (detail) } } } input type="checkbox" name=(nom) value=(valeur) checked[oui]; } };
     feuille("Tarifs", Some("/reglages/tarifs"), e, html! {
-        div.g { (champ("base", "Cotisation (€)", &t.base, "text", true)) (champ("reduit", "Tarif réduit : moins (€)", &t.reduit, "text", true)) (champ("fratrie", "Fratrie : moins (€)", &t.fratrie, "text", true)) (champ("pass", "Pass'Sport : moins (€)", &t.pass, "text", true)) (champ("plancher", "Montant minimum (€)", &t.plancher, "text", true)) (coche("cumul", "Fratrie cumulable", t.cumul.is_some(), false)) }
+        h2 { "Cotisation" }
+        div.g { (champ("base", "Cotisation (€)", &t.base, "text", true)) (champ("plancher", "Montant minimum (€)", &t.plancher, "text", true)) }
+        h2 { "Licences, en plus de la cotisation" }
+        div.g { @for (f, p) in t.fed.iter().zip(&t.prix) { label.f { span { (f) " (€)" input type="hidden" name="fed" value=(f); } input name="prix" value=(p) inputmode="decimal" required autocomplete="off"; } } }
+        p.foot { "Laissez 0 si la licence est déjà comprise dans la cotisation." }
+        h2 { "Licence offerte pour" }
+        div.g { @for k in &c.categories { (basculer("offerte_cat", &k.id.to_string(), &k.nom, &ages(k), t.offerte_cat.contains(&k.id))) } }
+        p.foot { "Pour une seule personne (bénévole, professeur…), cochez « Licence offerte » dans sa fiche." }
+        h2 { "Tarif réduit" }
+        div.g { (champ("reduit", "Réduction (€)", &t.reduit, "text", true)) }
+        h2 { "Tarif réduit pour" }
+        div.g {
+            @for k in &c.categories { (basculer("reduit_cat", &k.id.to_string(), &k.nom, &format!("{}, {}", ages(k), k.cours), t.reduit_cat.contains(&k.id))) }
+            @for g in &c.grades { (basculer("reduit_grade", g, &format!("Ceinture {}", g.to_lowercase()), "", t.reduit_grade.contains(g))) }
+        }
+        h2 { "Autres réductions" }
+        div.g { (champ("fratrie", "Fratrie : moins (€)", &t.fratrie, "text", true)) (coche("cumul", "Fratrie cumulable", t.cumul.is_some(), false)) (champ("pass", "Pass'Sport : moins (€)", &t.pass, "text", true)) }
         p.foot { "La remise fratrie s'applique à partir du deuxième inscrit de la famille." }
+        h2 { "Déjà inscrits en " (c.saison) }
+        div.g { (coche("appliquer", "Recalculer leur montant", t.appliquer.is_some(), false)) }
+        p.foot { "Sans cocher, seules les prochaines inscriptions changent. Les paiements reçus ne bougent jamais." }
         button.p.esp { "Enregistrer" }
     })
 }
 pub async fn tarifs(State(st): State<Etat>) -> Resultat {
-    let t = Contexte::charger(&st.db).await?.tarif;
-    Ok(vue_tarifs(&Tarifs { base: montant(t.base), reduit: montant(t.reduit), fratrie: montant(t.fratrie), pass: montant(t.pass), plancher: montant(t.plancher), cumul: t.cumul_fratrie.then(|| "1".into()) }, None).into_response())
+    let c = Contexte::charger(&st.db).await?;
+    let t = &c.tarif;
+    let fed = c.licences();
+    let f = Tarifs {
+        base: montant(t.base), reduit: montant(t.reduit), fratrie: montant(t.fratrie), pass: montant(t.pass), plancher: montant(t.plancher),
+        cumul: t.cumul_fratrie.then(|| "1".into()),
+        prix: fed.iter().map(|f| montant(c.prix.get(f).copied().unwrap_or(0))).collect(),
+        fed,
+        reduit_cat: c.categories.iter().filter(|k| k.tarif_reduit).map(|k| k.id).collect(),
+        reduit_grade: c.grades_reduits.clone(),
+        offerte_cat: c.categories.iter().filter(|k| k.licence_offerte).map(|k| k.id).collect(),
+        appliquer: None,
+    };
+    Ok(vue_tarifs(&f, &c, None).into_response())
+}
+/// Tout ce qui fixe un montant, pour comparer avant et après dans le journal.
+fn photo(c: &Contexte) -> Value {
+    let noms = |f: &dyn Fn(&Categorie) -> bool| c.categories.iter().filter(|k| f(k)).map(|k| k.nom.as_str()).collect::<Vec<_>>().join(", ");
+    let mut v = json!({
+        "cotisation de base": euros(c.tarif.base), "réduction": euros(c.tarif.reduit), "fratrie": euros(c.tarif.fratrie), "Pass'Sport": euros(c.tarif.pass), "minimum": euros(c.tarif.plancher),
+        "fratrie cumulable": if c.tarif.cumul_fratrie { "oui" } else { "non" },
+        "tarif réduit pour": noms(&|k| k.tarif_reduit), "ceintures au tarif réduit": c.grades_reduits.join(", "), "licence offerte pour": noms(&|k| k.licence_offerte),
+    });
+    for f in c.licences() {
+        v[format!("licence {f}")] = json!(euros(c.prix.get(&f).copied().unwrap_or(0)));
+    }
+    v
 }
 pub async fn enregistrer_tarifs(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Form(t): Form<Tarifs>) -> Resultat {
-    let v: Option<Vec<i64>> = [&t.base, &t.reduit, &t.fratrie, &t.pass, &t.plancher].iter().map(|x| centimes(x)).collect();
-    let Some(v) = v else { return Ok(a_corriger(vue_tarifs(&t, Some("Vérifiez les montants : des chiffres, avec deux décimales au plus.")))) };
-    let n = Tarif { base: v[0], reduit: -v[1], fratrie: -v[2], pass: -v[3], plancher: v[4], cumul_fratrie: t.cumul.is_some() };
+    let c = Contexte::charger(&st.db).await?;
+    let montants: Option<Vec<i64>> = [&t.base, &t.reduit, &t.fratrie, &t.pass, &t.plancher].into_iter().chain(&t.prix).map(|x| centimes(x)).collect();
+    let Some(v) = montants else { return Ok(a_corriger(vue_tarifs(&t, &c, Some("Vérifiez les montants : des chiffres, avec deux décimales au plus.")))) };
+    let mut prix = c.prix.clone();
+    prix.extend(t.fed.iter().cloned().zip(v[5..].iter().copied()).filter(|(f, _)| c.licences().contains(f)));
+    let grades: Vec<&String> = c.grades.iter().filter(|g| t.reduit_grade.contains(g)).collect();
     let mut tx = st.db.begin().await?;
-    let (id, a): (i64, Value) = sqlx::query_as("SELECT s.id, to_jsonb(s) FROM saison s WHERE s.id = (SELECT saison_id FROM reglages) FOR UPDATE").fetch_one(&mut *tx).await?;
-    sqlx::query("UPDATE saison SET base=$1, reduit=$2, fratrie=$3, pass=$4, plancher=$5, cumul_fratrie=$6 WHERE id=$7")
-        .bind(n.base).bind(n.reduit).bind(n.fratrie).bind(n.pass).bind(n.plancher).bind(n.cumul_fratrie).bind(id).execute(&mut *tx).await?;
-    journal::ecrire(&mut tx, Some(u.id), "tarifs", "saison", Some(id), json!({"avant": a, "apres": {"base": n.base, "reduit": n.reduit, "fratrie": n.fratrie, "pass": n.pass, "plancher": n.plancher, "cumul_fratrie": n.cumul_fratrie}})).await?;
+    let id: i64 = sqlx::query_scalar("SELECT s.id FROM saison s WHERE s.id = (SELECT saison_id FROM reglages) FOR UPDATE").fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE saison SET base=$1, reduit=$2, fratrie=$3, pass=$4, plancher=$5, cumul_fratrie=$6, prix_licences=$7 WHERE id=$8")
+        .bind(v[0]).bind(-v[1]).bind(-v[2]).bind(-v[3]).bind(v[4]).bind(t.cumul.is_some()).bind(json!(prix)).bind(id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE categorie SET tarif_reduit = id = ANY($1), licence_offerte = id = ANY($2)").bind(&t.reduit_cat).bind(&t.offerte_cat).execute(&mut *tx).await?;
+    sqlx::query("UPDATE reglages SET grades_reduits = $1").bind(grades).execute(&mut *tx).await?;
+    let n = Contexte::lire(&mut tx).await?;
+    journal::ecrire(&mut tx, Some(u.id), "tarifs", "saison", Some(id), json!({"avant": photo(&c), "apres": photo(&n)})).await?;
+    if t.appliquer.is_some() {
+        // Toutes les familles, dans l'ordre, pour ne pas croiser un paiement en cours.
+        sqlx::query("SELECT 1 FROM famille ORDER BY id FOR UPDATE").execute(&mut *tx).await?;
+        let l: Vec<Adherent> = sqlx::query_as(&format!("{ADHERENT} WHERE a.id IS NOT NULL")).bind(n.saison_id).fetch_all(&mut *tx).await?;
+        for a in &l {
+            recalculer(&mut tx, &n, u.id, a).await?;
+        }
+    }
     tx.commit().await?;
     Ok(aller("/reglages?m=tarifs"))
 }
@@ -118,7 +200,7 @@ pub async fn ouvrir_saison(State(st): State<Etat>, Extension(u): Extension<Utili
     let (id, annee): (i64, i32) = sqlx::query_as("SELECT s.id, s.annee FROM reglages r JOIN saison s ON s.id = r.saison_id FOR UPDATE").fetch_one(&mut *tx).await?;
     // Double clic : la deuxième demande trouve la saison déjà ouverte et ne fait rien.
     if o.annee == annee + 1 {
-        let n: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base, reduit, fratrie, pass, plancher, cumul_fratrie) SELECT $1, $2, base, reduit, fratrie, pass, plancher, cumul_fratrie FROM saison WHERE id = $3 RETURNING id")
+        let n: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base, reduit, fratrie, pass, plancher, cumul_fratrie, prix_licences) SELECT $1, $2, base, reduit, fratrie, pass, plancher, cumul_fratrie, prix_licences FROM saison WHERE id = $3 RETURNING id")
             .bind(format!("{}-{}", o.annee, o.annee + 1)).bind(o.annee).bind(id).fetch_one(&mut *tx).await?;
         sqlx::query("UPDATE reglages SET saison_id = $1").bind(n).execute(&mut *tx).await?;
         journal::ecrire(&mut tx, Some(u.id), "ouverture", "saison", Some(n), json!({"annee": o.annee})).await?;
@@ -151,6 +233,7 @@ pub async fn journal(State(st): State<Etat>, Extension(u): Extension<Utilisateur
         }
         let l: Vec<Rangee> = sqlx::query_as("SELECT j.id, j.le, u.nom AS auteur, j.action, j.objet, j.details,
               CASE WHEN j.objet IN ('personne','sante','licences','documents') THEN (SELECT prenom || ' ' || nom FROM personne WHERE id = j.objet_id)
+                   WHEN j.objet = 'paiement' THEN (SELECT string_agg(p.prenom || ' ' || p.nom, ', ') FROM affectation x JOIN adhesion a ON a.id = x.adhesion_id JOIN personne p ON p.id = a.personne_id WHERE x.reglement_id = j.objet_id)
                    WHEN j.objet = 'utilisateur' THEN (SELECT nom FROM utilisateur WHERE id = j.objet_id) END AS cible
               FROM journal j LEFT JOIN utilisateur u ON u.id = j.auteur_id WHERE ($1::bigint IS NULL OR j.id < $1) ORDER BY j.id DESC LIMIT $2")
             .bind(p.avant).bind(N).fetch_all(&st.db).await?;
@@ -178,6 +261,12 @@ fn libelle(action: &str, objet: &str) -> String {
         "invitation" => return "Lien personnel créé".into(),
         "tarifs" => return "Tarifs modifiés".into(),
         "ouverture" => return "Nouvelle saison ouverte".into(),
+        "paiement" => return "Paiement".into(),
+        "annule" => return "Paiement annulé".into(),
+        "rejete" => return "Chèque rejeté".into(),
+        "depot" => return "Dépôt en banque".into(),
+        "encaissement" => return "Chèques encaissés".into(),
+        "recalcul" => return "Montant recalculé".into(),
         "creation" => "Création",
         "modification" => "Modification",
         "validation" => "Validation",
@@ -188,6 +277,7 @@ fn libelle(action: &str, objet: &str) -> String {
     let o = match objet {
         "personne" => "fiche",
         "utilisateur" => "compte",
+        "creneau" => "cours",
         "sante" => "santé",
         "licences" => "licence",
         "documents" => "document médical",
@@ -217,6 +307,9 @@ fn resume(d: &Value) -> Option<String> {
             (Some(a), Some(b)) => l.extend(b.iter().filter(|(k, v)| a.get(*k) != Some(v)).map(|(k, v)| format!("{k} : {} → {}", t(a.get(k).unwrap_or(&Value::Null)), t(v)))),
             _ => l.push(format!("{} → {}", t(a), t(b))),
         }
+    }
+    if let Some(t) = m.get("texte").and_then(Value::as_str) {
+        l.insert(0, t.into());
     }
     (!l.is_empty()).then(|| l.join(" · "))
 }

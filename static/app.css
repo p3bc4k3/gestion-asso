@@ -106,3 +106,7 @@ summary.rd2{padding:0;min-height:44px}.mn .menu a{display:flex;align-items:cente
 main form{padding:0}main .cnt b{color:var(--ink);font-weight:600}
 nav form.sortie{margin-top:auto;padding:0 12px}nav form.sortie button{color:var(--sub);font-size:15px}
 button.r{color:inherit}button.r.t{color:var(--blue)}
+.leger{font-weight:400;color:var(--sub);text-align:end;overflow-wrap:anywhere}.centre{text-align:center}.big.centre{padding-top:4px}
+.lg{display:flex;align-items:center;gap:12px;flex:1;color:inherit}.lg>div{flex:1}.r .pr svg{width:22px;height:22px}
+.f>b{flex:1.2}.f>b.num{flex:none}.r .rd2{background:none;margin-right:-8px}span.rd2{visibility:hidden}
+.bt{display:grid;place-items:center;text-decoration:none}.amt input{width:3.6em}

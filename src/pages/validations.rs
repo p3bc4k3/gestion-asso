@@ -10,7 +10,7 @@ use serde_json::json;
 use super::adherents::{Adherent, Contexte, auj, inscrits, un};
 use crate::droits::Utilisateur;
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::age;
+use crate::metier::{age, euros};
 use crate::vues::{Cadre, a_corriger, aller, feuille, ic, initiales};
 use crate::{Etat, journal};
 
@@ -36,8 +36,7 @@ impl Genre {
     fn options(self, c: &Contexte) -> Vec<String> {
         match self {
             Genre::Documents => vec!["Certificat".into(), "Attestation".into()],
-            Genre::Licences if c.federations.is_empty() => vec!["Licence".into()],
-            Genre::Licences => c.federations.clone(),
+            Genre::Licences => c.licences(),
         }
     }
 }
@@ -75,7 +74,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
                 @for a in &l { label.r data-texte={(a.cle()) " " (a.cle())} {
                     input type="checkbox" name="ids" value=(a.adhesion_id.unwrap_or(0)) id={"v" (a.id)};
                     (initiales(&a.prenom, &a.nom))
-                    div { strong { (a.prenom) " " (a.nom) } small { (age(auj(), a.naissance)) " ans" @if let Some(l) = &a.lieu { ", " (l) } } }
+                    div { strong { (a.prenom) " " (a.nom) } small { (age(auj(), a.naissance)) " ans" @if let Some(l) = &a.lieu { ", " (l) } @if g == Genre::Licences { @if let Some(f) = a.federation.as_deref().filter(|f| !f.is_empty()) { ", " (f) } } @if a.reste() > 0 { ", reste " (euros(a.reste())) } } }
                 } }
                 p.empty hidden[!l.is_empty()] { "Tout est en règle" }
             }
@@ -99,7 +98,13 @@ fn vue(g: Genre, c: &Contexte, l: &[&Adherent], lot: &Lot, e: Option<&str>) -> M
     let deja = l.len() - a_faire;
     let options = g.options(c);
     let actuel = seul.and_then(|a| if g == Genre::Licences { a.licence.clone() } else { a.doc_type.clone() });
-    let choisi = Some(lot.choix.clone()).filter(|x| options.contains(x)).or(actuel.clone()).unwrap_or_else(|| options[0].clone());
+    // Licence demandée à l'inscription, si elle est la même pour tous.
+    let mut prevues: Vec<&str> = l.iter().filter(|a| g == Genre::Licences && !g.fait(a)).filter_map(|a| a.federation.as_deref()).filter(|f| !f.is_empty()).collect();
+    prevues.sort_unstable();
+    prevues.dedup();
+    let prevue = if let [p] = prevues[..] { Some(p.to_string()).filter(|x| options.contains(x)) } else { None };
+    let melange = prevues.len() > 1;
+    let choisi = Some(lot.choix.clone()).filter(|x| options.contains(x)).or(actuel.clone()).or(prevue).unwrap_or_else(|| options[0].clone());
     let s = if a_faire > 1 { "s" } else { "" };
     let titre = if g == Genre::Licences { "Licence" } else { "Document médical" };
     feuille(titre, Some(&format!("/validations/{}", g.code())), e, html! {
@@ -109,6 +114,7 @@ fn vue(g: Genre, c: &Contexte, l: &[&Adherent], lot: &Lot, e: Option<&str>) -> M
         }
         @for a in l { input type="hidden" name="ids" value=(a.adhesion_id.unwrap_or(0)); }
         fieldset.seg { legend.cache { "Type" } @for o in &options { label { input type="radio" name="choix" value=(o) checked[*o == choisi]; span { (o) } } } }
+        @if melange { p.msg.att { "Ces personnes n'ont pas toutes demandé la même licence. La licence choisie ici les remplacera, et son prix sera recalculé." } }
         div.g {
             label.f { span { (if g == Genre::Licences { "Validée le" } else { "Reçu le" }) } input type="date" name="le" required value=(if lot.le.is_empty() { auj().to_string() } else { lot.le.clone() }); }
             @if let (Some(a), Genre::Licences) = (seul, g) { label.f { span { "Numéro" } input name="numero" value=(a.licence_numero.as_deref().unwrap_or("")) placeholder="Facultatif" autocomplete="off"; } }
@@ -173,6 +179,12 @@ pub async fn valider(State(st): State<Etat>, Extension(u): Extension<Utilisateur
         if g == Genre::Licences {
             sqlx::query("UPDATE adhesion SET licence=$1, licence_le=$2, licence_numero=CASE WHEN $3 THEN $4 ELSE licence_numero END WHERE id=$5")
                 .bind(&lot.choix).bind(le).bind(seul).bind(&numero).bind(id).execute(&mut *tx).await?;
+            // La fédération a changé depuis l'inscription : le prix de la licence suit.
+            let a = l.iter().find(|a| a.adhesion_id == Some(*id)).ok_or(Erreur::Introuvable)?;
+            if a.federation.as_deref() != Some(lot.choix.as_str()) {
+                sqlx::query("UPDATE adhesion SET federation = $1 WHERE id = $2").bind(&lot.choix).bind(id).execute(&mut *tx).await?;
+                super::saisie::poser_lignes(&mut tx, *id, "licence", &c.lignes_licence(a.naissance, &lot.choix, a.licence_offerte == Some(true))).await?;
+            }
         } else {
             sqlx::query("UPDATE adhesion SET doc_type=$1, doc_le=$2 WHERE id=$3").bind(&lot.choix).bind(le).bind(id).execute(&mut *tx).await?;
         }

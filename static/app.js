@@ -33,9 +33,9 @@ document.addEventListener('htmx:afterRequest', e => { if (e.detail.elt.id === 'f
 function compter() {
   const f = document.getElementById('lot');
   if (!f) return;
-  const c = [...f.querySelectorAll('[name=ids]:checked')], caches = c.filter(x => x.closest('[hidden]')).length, n = c.length, go = document.getElementById('go');
+  const c = [...f.querySelectorAll('[name=ids]:checked')], caches = c.filter(x => x.closest('[hidden]')).length, n = c.length, mot = f.dataset.mot || 'personne', un = f.dataset.mot ? 'un' : 'une', somme = c.reduce((t, x) => t + +(x.dataset.centimes || 0), 0), go = document.getElementById('go');
   document.getElementById('coches').textContent = n ? `, ${n} coché${n > 1 ? 's' : ''}${caches ? `, dont ${caches} hors recherche` : ''}` : '';
-  if (go) { go.disabled = !n; go.textContent = n ? `Continuer avec ${n} personne${n > 1 ? 's' : ''}` : 'Cochez au moins une personne'; }
+  if (go) { go.disabled = !n; go.textContent = n ? somme ? `Déposer ${n} ${mot}${n > 1 ? 's' : ''}, ${(somme / 100).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' })}` : `Continuer avec ${n} ${mot}${n > 1 ? 's' : ''}` : `Cochez au moins ${un} ${mot}`; }
   const vus = [...f.querySelectorAll('[data-texte]:not([hidden]) [name=ids]')], tout = f.querySelector('[data-tout]');
   if (tout) tout.textContent = vus.length && vus.every(x => x.checked) ? 'Tout décocher' : 'Tout cocher';
 }
@@ -44,6 +44,7 @@ document.addEventListener('input', e => {
   if (cible) {
     const mots = sansAccent(e.target.value).split(/\s+/), l = document.querySelector(cible), lignes = [...l.querySelectorAll('[data-texte]')];
     for (const x of lignes) x.hidden = !mots.every(m => x.dataset.texte.includes(m));
+    for (const g of l.querySelectorAll('section')) g.hidden = !g.querySelector('[data-texte]:not([hidden])');
     const vide = l.querySelector('.empty');
     if (vide) { vide.hidden = lignes.some(x => !x.hidden); if (lignes.length) vide.textContent = 'Personne à ce nom'; }
   }
@@ -67,3 +68,6 @@ document.addEventListener('click', e => {
   for (const m of document.querySelectorAll('details.mn[open]')) if (!m.contains(t)) m.open = false;
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') for (const m of document.querySelectorAll('details.mn[open]')) m.open = false; });
+// Des cases peuvent être déjà cochées à l'ouverture, ou restaurées au retour sur la page.
+compter();
+addEventListener('pageshow', compter);

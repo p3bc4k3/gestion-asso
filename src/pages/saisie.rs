@@ -12,7 +12,7 @@ use super::adherents::{ADHERENT, Adherent, Contexte, auj, un};
 use super::utilisateurs::email_valable;
 use crate::droits::Utilisateur;
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::{Situation, age, lignes_cotisation, trouve};
+use crate::metier::{age, euros, lignes_cotisation, trouve};
 use crate::vues::{Cadre, a_corriger, aller, champ, choix, coche, feuille, ic, initiales};
 use crate::{Etat, journal};
 
@@ -36,6 +36,10 @@ pub struct Saisie {
     code_postal: String,
     ville: String,
     pass_code: String,
+    federation: String,
+    licence_offerte: Option<String>,
+    /// Personne déjà connue (réinscription), pour le calcul de la fratrie.
+    personne: String,
     reglement: Option<String>,
     droit_image: Option<String>,
 }
@@ -60,6 +64,9 @@ impl From<&Adherent> for Saisie {
             code_postal: a.code_postal.clone(),
             ville: a.ville.clone(),
             pass_code: a.pass_code.clone().unwrap_or_default(),
+            federation: a.federation.clone().unwrap_or_default(),
+            licence_offerte: oui(a.licence_offerte),
+            personne: a.id.to_string(),
             reglement: oui(a.reglement),
             droit_image: oui(a.droit_image),
         }
@@ -96,6 +103,9 @@ fn valider(mut s: Saisie, c: &Contexte) -> Result<Valide, (Saisie, String)> {
     if !s.grade.is_empty() && !c.grades.contains(&s.grade) {
         return erreur(&s, "Ce grade n'existe pas.");
     }
+    if !s.federation.is_empty() && !c.licences().contains(&s.federation) {
+        return erreur(&s, "Cette licence n'existe pas.");
+    }
     if age(auj(), naissance) < 18 && (s.responsable.is_empty() || (s.tel1.is_empty() && s.tel2.is_empty())) {
         return erreur(&s, "Pour un mineur, indiquez le responsable et au moins un téléphone.");
     }
@@ -106,6 +116,12 @@ fn champs(s: &Saisie, c: &Contexte, inscription: bool) -> Markup {
     let vide = || ("".to_string(), "Choisir".to_string());
     let grades: Vec<_> = std::iter::once(vide()).chain(c.grades.iter().map(|g| (g.clone(), g.clone()))).collect();
     let lieux: Vec<_> = std::iter::once(vide()).chain(c.lieux.iter().map(|l| (l.0.to_string(), l.1.clone()))).collect();
+    let licences: Vec<_> = std::iter::once((String::new(), "Aucune".to_string()))
+        .chain(c.licences().into_iter().map(|f| {
+            let p = c.prix.get(&f).copied().unwrap_or(0);
+            (f.clone(), if p > 0 { format!("{f}, {}", euros(p)) } else { f })
+        }))
+        .collect();
     let sexes = [vide(), ("F".into(), "Féminin".into()), ("M".into(), "Masculin".into())];
     html! {
         input type="hidden" name="famille" value=(s.famille);
@@ -121,8 +137,14 @@ fn champs(s: &Saisie, c: &Contexte, inscription: bool) -> Markup {
         div.g { (champ("responsable", "Nom", &s.responsable, "text", false)) (champ("tel1", "Téléphone 1", &s.tel1, "tel", false)) (champ("tel2", "Téléphone 2", &s.tel2, "tel", false)) }
         h2 { "Coordonnées de la famille" }
         div.g { (champ("email", "E-mail", &s.email, "email", true)) (champ("adresse", "Adresse", &s.adresse, "text", false)) (champ("code_postal", "Code postal", &s.code_postal, "text", false)) (champ("ville", "Ville", &s.ville, "text", false)) }
+        h2 { "Licence" }
+        div.g { (choix("federation", "Licence", &s.federation, &licences)) (coche("licence_offerte", "Licence offerte", s.licence_offerte.is_some(), false)) }
         h2 { (if inscription { "À confirmer pour " } else { "Inscription " }) (c.saison) }
         div.g { (coche("reglement", "Règlement intérieur accepté", s.reglement.is_some(), inscription)) (coche("droit_image", "Droit à l'image autorisé", s.droit_image.is_some(), false)) (champ("pass_code", "Code Pass'Sport", &s.pass_code, "text", false)) }
+        @if inscription {
+            input type="hidden" name="personne" value=(s.personne);
+            div hx-post="/adherents/calcul" hx-trigger="load, change from:#fm" hx-include="#fm" hx-target="this" {}
+        }
     }
 }
 
@@ -143,24 +165,66 @@ fn doublon(e: &sqlx::Error) -> bool {
     e.as_database_error().is_some_and(|d| d.is_unique_violation())
 }
 
-async fn poser_lignes(c: &mut PgConnection, cx: &Contexte, adhesion: i64, s: &Situation) -> sqlx::Result<i64> {
-    sqlx::query("DELETE FROM adhesion_ligne WHERE adhesion_id = $1").bind(adhesion).execute(&mut *c).await?;
-    let mut total = 0;
-    for (t, m) in lignes_cotisation(&cx.tarif, s) {
-        sqlx::query("INSERT INTO adhesion_ligne (adhesion_id, libelle, centimes) VALUES ($1,$2,$3)").bind(adhesion).bind(t).bind(m).execute(&mut *c).await?;
-        total += m;
+/// Remplace les lignes d'un genre et rend leur total.
+pub async fn poser_lignes(c: &mut PgConnection, adhesion: i64, genre: &str, lignes: &[(String, i64)]) -> sqlx::Result<i64> {
+    sqlx::query("DELETE FROM adhesion_ligne WHERE adhesion_id = $1 AND genre = $2").bind(adhesion).bind(genre).execute(&mut *c).await?;
+    for (t, m) in lignes {
+        sqlx::query("INSERT INTO adhesion_ligne (adhesion_id, genre, libelle, centimes) VALUES ($1,$2,$3,$4)").bind(adhesion).bind(genre).bind(t).bind(m).execute(&mut *c).await?;
     }
-    Ok(total)
+    Ok(lignes.iter().map(|l| l.1).sum())
+}
+async fn total(c: &mut PgConnection, adhesion: i64) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT coalesce(sum(centimes), 0)::bigint FROM adhesion_ligne WHERE adhesion_id = $1").bind(adhesion).fetch_one(c).await
+}
+/// Applique les tarifs du jour à une inscription existante. Ne rend un montant que s'il change.
+pub async fn recalculer(tx: &mut PgConnection, c: &Contexte, auteur: i64, a: &Adherent) -> sqlx::Result<Option<i64>> {
+    let Some(adh) = a.adhesion_id else { return Ok(None) };
+    let du = poser_lignes(tx, adh, "cotisation", &lignes_cotisation(&c.tarif, &c.situation(a.naissance, &a.grade, a.fratrie == Some(true), a.pass()))).await?
+        + poser_lignes(tx, adh, "licence", &c.lignes_licence(a.naissance, a.federation.as_deref().unwrap_or(""), a.licence_offerte == Some(true))).await?;
+    if du == a.du {
+        return Ok(None);
+    }
+    journal::ecrire(tx, Some(auteur), "recalcul", "personne", Some(a.id), json!({"cotisation": [a.du, du]})).await?;
+    Ok(Some(du))
+}
+pub async fn recalculer_un(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    let mut tx = st.db.begin().await?;
+    sqlx::query("SELECT 1 FROM famille WHERE id = (SELECT famille_id FROM personne WHERE id = $1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let a: Option<Adherent> = sqlx::query_as(&format!("{ADHERENT} WHERE p.id = $2 AND a.id IS NOT NULL")).bind(c.saison_id).bind(id).fetch_optional(&mut *tx).await?;
+    recalculer(&mut tx, &c, u.id, &a.ok_or(Erreur::Introuvable)?).await?;
+    tx.commit().await?;
+    Ok(aller(&format!("/adherents/{id}?onglet=paiements&m=recalcule")))
+}
+/// Montant affiché pendant l'inscription. Rien n'est enregistré.
+pub async fn calcul(State(st): State<Etat>, Form(s): Form<Saisie>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    let Ok(ne) = s.naissance.parse::<NaiveDate>() else {
+        return Ok(html! { p.foot { "Indiquez la date de naissance pour voir le montant à régler." } }.into_response());
+    };
+    let fratrie: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.famille_id = $1 AND a.saison_id = $2 AND p.id IS DISTINCT FROM $3)")
+        .bind(s.famille.parse::<i64>().ok()).bind(c.saison_id).bind(s.personne.parse::<i64>().ok()).fetch_one(&st.db).await?;
+    let mut l = lignes_cotisation(&c.tarif, &c.situation(ne, &s.grade, fratrie, !s.pass_code.trim().is_empty()));
+    l.extend(c.lignes_licence(ne, &s.federation, s.licence_offerte.is_some()));
+    Ok(html! {
+        h2 { "À régler" }
+        div.g {
+            @for (t, m) in &l { div.f { span { (t) } b.num.leger { (euros(*m)) } } }
+            div.f { span { b { "Total" } } b.num { (euros(l.iter().map(|x| x.1).sum())) } }
+        }
+    }.into_response())
 }
 /// La famille est verrouillée par l'appelant : le rang dans la fratrie est sûr.
 async fn inscrire(c: &mut PgConnection, cx: &Contexte, famille: i64, personne: i64, v: &Valide) -> sqlx::Result<(i64, i64)> {
     let autres: i64 = sqlx::query_scalar("SELECT count(*) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.famille_id = $1 AND a.saison_id = $2 AND p.id <> $3")
         .bind(famille).bind(cx.saison_id).bind(personne).fetch_one(&mut *c).await?;
     let fratrie = autres > 0;
-    let id: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, pass_code) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+    let id: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, pass_code, federation, licence_offerte) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id")
         .bind(personne).bind(cx.saison_id).bind(v.lieu).bind(fratrie).bind(v.s.reglement.is_some()).bind(v.s.droit_image.is_some()).bind(&v.s.pass_code)
+        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some())
         .fetch_one(&mut *c).await?;
-    let du = poser_lignes(c, cx, id, &cx.situation(v.naissance, &v.s.grade, fratrie, !v.s.pass_code.is_empty())).await?;
+    let du = poser_lignes(c, id, "cotisation", &lignes_cotisation(&cx.tarif, &cx.situation(v.naissance, &v.s.grade, fratrie, !v.s.pass_code.is_empty()))).await?
+        + poser_lignes(c, id, "licence", &cx.lignes_licence(v.naissance, &v.s.federation, v.s.licence_offerte.is_some())).await?;
     Ok((id, du))
 }
 async fn maj_famille(c: &mut PgConnection, id: i64, s: &Saisie) -> Result<(), Echec> {
@@ -188,6 +252,9 @@ pub async fn nouveau(State(st): State<Etat>, Query(d): Query<Dans>) -> Resultat 
         let a: Adherent = sqlx::query_as(&format!("{ADHERENT} WHERE p.famille_id = $2 ORDER BY p.id LIMIT 1")).bind(c.saison_id).bind(f).fetch_optional(&st.db).await?.ok_or(Erreur::Introuvable)?;
         s = Saisie { version: String::new(), prenom: String::new(), naissance: String::new(), sexe: String::new(), grade: String::new(), tel: String::new(), pass_code: String::new(), reglement: None, droit_image: None, ..Saisie::from(&a) };
     }
+    s.personne.clear();
+    s.licence_offerte = None;
+    s.federation = c.federations.first().cloned().unwrap_or_default();
     if c.lieux.len() == 1 {
         s.lieu = c.lieux[0].0.to_string();
     }
@@ -307,6 +374,7 @@ fn differences(avant: &Saisie, apres: &Saisie) -> Value {
         ("email", avant.email.clone(), apres.email.clone()), ("adresse", avant.adresse.clone(), apres.adresse.clone()),
         ("code_postal", avant.code_postal.clone(), apres.code_postal.clone()), ("ville", avant.ville.clone(), apres.ville.clone()),
         ("pass_code", avant.pass_code.clone(), apres.pass_code.clone()),
+        ("licence", avant.federation.clone(), apres.federation.clone()), ("licence_offerte", oui(&avant.licence_offerte), oui(&apres.licence_offerte)),
         ("reglement", oui(&avant.reglement), oui(&apres.reglement)), ("droit_image", oui(&avant.droit_image), oui(&apres.droit_image)),
     ] {
         if x != y {
@@ -321,14 +389,23 @@ async fn modifier_dans(st: &Etat, c: &Contexte, auteur: i64, id: i64, v: &Valide
     let Some(adh) = a.adhesion_id else { return refus("Cette personne n'est pas inscrite cette saison.") };
     let mut d = differences(&Saisie::from(&a), &v.s);
     maj_personne(&mut tx, &a, v).await?;
-    sqlx::query("UPDATE adhesion SET lieu_id=$1, reglement=$2, droit_image=$3, pass_code=$4 WHERE id=$5")
-        .bind(v.lieu).bind(v.s.reglement.is_some()).bind(v.s.droit_image.is_some()).bind(&v.s.pass_code).bind(adh).execute(&mut *tx).await?;
+    sqlx::query("UPDATE adhesion SET lieu_id=$1, reglement=$2, droit_image=$3, pass_code=$4, federation=$6, licence_offerte=$7 WHERE id=$5")
+        .bind(v.lieu).bind(v.s.reglement.is_some()).bind(v.s.droit_image.is_some()).bind(&v.s.pass_code).bind(adh)
+        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some()).execute(&mut *tx).await?;
     // La cotisation est figée, sauf si un critère de tarif de cette personne change.
     let f = a.fratrie == Some(true);
-    let avant = c.situation(a.naissance, &a.grade, f, a.pass_code.as_deref().is_some_and(|p| !p.is_empty()));
+    let avant = c.situation(a.naissance, &a.grade, f, a.pass());
     let apres = c.situation(v.naissance, &v.s.grade, f, !v.s.pass_code.is_empty());
     if avant != apres {
-        let du = poser_lignes(&mut tx, c, adh, &apres).await?;
+        poser_lignes(&mut tx, adh, "cotisation", &lignes_cotisation(&c.tarif, &apres)).await?;
+    }
+    let avant = c.lignes_licence(a.naissance, a.federation.as_deref().unwrap_or(""), a.licence_offerte == Some(true));
+    let apres = c.lignes_licence(v.naissance, &v.s.federation, v.s.licence_offerte.is_some());
+    if avant != apres {
+        poser_lignes(&mut tx, adh, "licence", &apres).await?;
+    }
+    let du = total(&mut tx, adh).await?;
+    if du != a.du {
         d["cotisation"] = json!([a.du, du]);
     }
     journal::ecrire(&mut tx, Some(auteur), "modification", "personne", Some(id), d).await?;
@@ -342,6 +419,7 @@ impl Saisie {
         self.reglement = None;
         self.droit_image = None;
         self.pass_code.clear();
+        self.licence_offerte = None;
         self
     }
 }
@@ -359,8 +437,11 @@ pub async fn reinscrire(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat
         return Ok(aller(&format!("/adherents/{id}")));
     }
     let mut s = Saisie::from(&a).pour_reinscrire();
-    let dernier: Option<i64> = sqlx::query_scalar("SELECT a.lieu_id FROM adhesion a JOIN saison s ON s.id = a.saison_id WHERE a.personne_id = $1 ORDER BY s.annee DESC LIMIT 1").bind(id).fetch_optional(&st.db).await?;
-    s.lieu = dernier.map(|l| l.to_string()).unwrap_or_default();
+    let dernier: Option<(i64, String)> = sqlx::query_as("SELECT a.lieu_id, a.federation FROM adhesion a JOIN saison s ON s.id = a.saison_id WHERE a.personne_id = $1 ORDER BY s.annee DESC LIMIT 1").bind(id).fetch_optional(&st.db).await?;
+    if let Some((l, f)) = dernier {
+        s.lieu = l.to_string();
+        s.federation = f;
+    }
     Ok(vue_reinscrire(id, &s, &c, None).into_response())
 }
 pub async fn enregistrer_reinscription(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(s): Form<Saisie>) -> Resultat {

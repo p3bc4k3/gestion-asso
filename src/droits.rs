@@ -43,6 +43,10 @@ pub enum Action {
     VoirAdherents,
     ModifierAdherents,
     VoirSante,
+    /// Dépôt en banque, encaissement, rejet.
+    Banque,
+    /// Faire l'appel, voir le contact et la santé des participants.
+    Presences,
     Administrer,
 }
 
@@ -63,6 +67,8 @@ impl Utilisateur {
             Action::VoirAdherents => self.role != Professeur,
             Action::ModifierAdherents => matches!(self.role, Saisie | Tresorier | Admin),
             Action::VoirSante => self.role == Admin || (self.role == Saisie && self.sante),
+            Action::Banque => matches!(self.role, Tresorier | Admin),
+            Action::Presences => matches!(self.role, Professeur | Saisie | Admin),
             Action::Administrer => self.role == Admin,
         }
     }
@@ -97,6 +103,26 @@ pub const ROUTES: &[(&str, &str, Action)] = &[
     ("GET", "/validations/{genre}/confirmer", Action::ModifierAdherents),
     ("POST", "/validations/{genre}", Action::ModifierAdherents),
     ("POST", "/validations/{genre}/retirer", Action::ModifierAdherents),
+    ("POST", "/adherents/calcul", Action::ModifierAdherents),
+    ("POST", "/adherents/{id}/recalculer", Action::ModifierAdherents),
+    ("GET", "/adherents/{id}/paiement", Action::ModifierAdherents),
+    ("POST", "/adherents/{id}/paiement", Action::ModifierAdherents),
+    ("POST", "/adherents/{id}/paiement/apercu", Action::ModifierAdherents),
+    ("GET", "/paiements/{id}", Action::VoirAdherents),
+    ("POST", "/paiements/{id}/annuler", Action::ModifierAdherents),
+    ("POST", "/paiements/{id}/mois", Action::ModifierAdherents),
+    ("POST", "/paiements/{id}/rejeter", Action::Banque),
+    ("GET", "/cheques", Action::ModifierAdherents),
+    ("GET", "/cheques/deposer", Action::Banque),
+    ("POST", "/cheques/deposer", Action::Banque),
+    ("POST", "/cheques/encaisser/{id}", Action::Banque),
+    ("GET", "/presences", Action::Presences),
+    ("POST", "/presences", Action::Presences),
+    ("GET", "/presences/chercher", Action::Presences),
+    ("POST", "/presences/invite", Action::Presences),
+    ("GET", "/presences/contact/{id}", Action::Presences),
+    ("GET", "/reglages/creneau", Action::Administrer),
+    ("POST", "/reglages/creneau", Action::Administrer),
     ("GET", "/utilisateurs", Action::Administrer),
     ("GET", "/utilisateurs/nouveau", Action::Administrer),
     ("POST", "/utilisateurs/nouveau", Action::Administrer),

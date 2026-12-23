@@ -40,6 +40,48 @@ pub fn lignes_cotisation(t: &Tarif, s: &Situation) -> Vec<(String, i64)> {
     l
 }
 
+/// Prix de la licence, à part : le minimum de cotisation ne la concerne pas.
+pub fn lignes_licence(federation: &str, prix: i64, offerte: bool) -> Vec<(String, i64)> {
+    if federation.is_empty() || prix == 0 {
+        return vec![];
+    }
+    let nom = if federation == "Licence" { "Licence".to_string() } else { format!("Licence {federation}") };
+    let mut l = vec![(nom, prix)];
+    if offerte {
+        l.push(("Licence offerte".into(), -prix));
+    }
+    l
+}
+
+/// Partage un montant au prorata de ce qui reste dû à chacun, au centime près.
+/// Personne ne reçoit plus que son reste. Le montant ne doit pas dépasser le total des restes.
+pub fn repartir(montant: i64, restes: &[i64]) -> Vec<i64> {
+    let total: i64 = restes.iter().sum();
+    if total <= 0 {
+        return vec![0; restes.len()];
+    }
+    let mut parts: Vec<i64> = restes.iter().map(|r| (montant as i128 * *r as i128 / total as i128) as i64).collect();
+    let mut manque = montant - parts.iter().sum::<i64>();
+    for (p, r) in parts.iter_mut().zip(restes) {
+        if manque > 0 && *p < *r {
+            *p += 1;
+            manque -= 1;
+        }
+    }
+    parts
+}
+
+/// « 100 € en 3 » : 33,34 + 33,33 + 33,33.
+pub fn partager(montant: i64, n: i64) -> Vec<i64> {
+    (0..n).map(|i| montant / n + (i < montant % n) as i64).collect()
+}
+
+pub fn mois(d: NaiveDate) -> String {
+    let m = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+    format!("{} {}", m[d.month0() as usize], d.year())
+}
+pub const JOURS: [&str; 7] = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"];
+
 /// Âge retenu pour la catégorie : année de la saison moins année de naissance.
 pub fn age_saison(annee: i32, naissance: NaiveDate) -> i32 {
     annee - naissance.year()
@@ -139,6 +181,24 @@ mod tests {
     fn jamais_sous_le_plancher() {
         let t = Tarif { base: 6000, plancher: 1000, ..t() };
         assert_eq!(total(&t, &s(true, true, true)), 1000);
+    }
+    #[test]
+    fn licences() {
+        let t = |l: Vec<(String, i64)>| l.iter().map(|x| x.1).sum::<i64>();
+        assert_eq!(t(lignes_licence("FFJDA", 4100, false)), 4100);
+        assert_eq!(t(lignes_licence("FFJDA", 4100, true)), 0);
+        assert_eq!(lignes_licence("FFJDA", 4100, true).len(), 2, "la remise reste visible");
+        assert!(lignes_licence("", 4100, false).is_empty() && lignes_licence("FFCO", 0, true).is_empty());
+    }
+    #[test]
+    fn repartition_au_centime() {
+        assert_eq!(repartir(10000, &[18000, 16500]), [5218, 4782]);
+        for (m, r) in [(1, vec![5, 5, 5]), (100, vec![33, 33, 34]), (99, vec![33, 33, 34]), (7, vec![0, 1, 9]), (12345, vec![9999, 1, 4000])] {
+            let p = repartir(m, &r);
+            assert_eq!(p.iter().sum::<i64>(), m);
+            assert!(p.iter().zip(&r).all(|(p, r)| p <= r && *p >= 0), "{p:?} {r:?}");
+        }
+        assert_eq!(partager(10000, 3), [3334, 3333, 3333]);
     }
     #[test]
     fn ages() {

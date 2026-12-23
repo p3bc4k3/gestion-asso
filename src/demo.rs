@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use crate::auth::hacher;
 use crate::metier::lignes_cotisation;
 use crate::pages::adherents::Contexte;
+use crate::pages::saisie::poser_lignes;
 use crate::pages::installation::creer_association;
 
 pub const EMAIL: &str = "demo@exemple.fr";
@@ -34,7 +35,7 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
     let mut tx = db.begin().await?;
     let lieux: Vec<String> = ["Dojo Centre", "Dojo Nord", "Dojo Sud"].map(String::from).into();
     let saison = creer_association(&mut tx, "Judo Club Exemple", true, &lieux, 21500).await?;
-    sqlx::query("UPDATE saison SET reduit=-3500, fratrie=-1500, pass=-5000 WHERE id=$1").bind(saison).execute(&mut *tx).await?;
+    sqlx::query("UPDATE saison SET reduit=-3500, fratrie=-1500, pass=-5000, prix_licences='{\"FFJDA\": 4000, \"FFCO\": 3000}' WHERE id=$1").bind(saison).execute(&mut *tx).await?;
     let passee: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base) SELECT (annee-1) || '-' || annee, annee-1, base FROM saison WHERE id=$1 RETURNING id").bind(saison).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO utilisateur (nom, email, mot_de_passe, role, sante) VALUES ('Camille Démo',$1,$2,'admin',true)").bind(EMAIL).bind(mdp).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -50,17 +51,28 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
                 let ne: NaiveDate = ne.parse()?;
                 let p: i64 = sqlx::query_scalar("INSERT INTO personne (famille_id, nom, prenom, naissance, sexe, grade) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")
                     .bind(fam).bind(nom).bind(prenom).bind(ne).bind(sexe).bind(grade).fetch_one(&mut *tx).await?;
-                let a: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, licence, licence_le, doc_type, doc_le) VALUES ($1,$2,$3,$4,true,true,$5,$6,$7,$8) RETURNING id")
+                let a: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, licence, licence_le, doc_type, doc_le, federation) VALUES ($1,$2,$3,$4,true,true,$5,$6,$7,$8,'FFJDA') RETURNING id")
                     .bind(p).bind(s).bind(c.lieux[*lieu].0).bind(i > 0)
                     .bind(lic.then_some("FFJDA")).bind(lic.then_some(le)).bind(doc.then_some("Certificat")).bind(doc.then_some(le))
                     .fetch_one(&mut *tx).await?;
-                for (t, m) in lignes_cotisation(&c.tarif, &c.situation(ne, grade, i > 0, false)) {
-                    sqlx::query("INSERT INTO adhesion_ligne (adhesion_id, libelle, centimes) VALUES ($1,$2,$3)").bind(a).bind(t).bind(m).execute(&mut *tx).await?;
-                }
+                poser_lignes(&mut tx, a, "cotisation", &lignes_cotisation(&c.tarif, &c.situation(ne, grade, i > 0, false))).await?;
+                poser_lignes(&mut tx, a, "licence", &c.lignes_licence(ne, "FFJDA", false)).await?;
             }
         }
     }
     sqlx::query("INSERT INTO sante (personne_id, texte) SELECT id, 'Allergie aux arachides (exemple)' FROM personne WHERE prenom = 'Chloé'").execute(&mut *tx).await?;
+    for (j, d, f, k, l) in [(1, "17:30", "18:30", "Enfants", 1), (2, "18:00", "19:00", "Enfants", 0), (2, "19:00", "20:30", "Ados & Adultes", 0), (3, "14:00", "15:00", "Baby", 0), (3, "15:00", "16:00", "Enfants", 0), (4, "19:00", "20:30", "Ados & Adultes", 0), (5, "18:30", "19:30", "Enfants", 2), (6, "10:30", "11:15", "Baby", 0)] {
+        sqlx::query("INSERT INTO creneau (jour, debut, fin, cours, lieu_id) VALUES ($1,$2::text::time,$3::text::time,$4,$5)").bind(j).bind(d).bind(f).bind(k).bind(c.lieux[l].0).execute(&mut *tx).await?;
+    }
+    // Paiements : (prénom, mode, montant ou tout si 0, dépôt dans N mois)
+    for (rang, (prenom, mode, m, dans)) in [("Karim", "virement", 0, 0), ("Élodie", "especes", 0, 0), ("Inès", "cheque", 0, 0), ("Tom", "cheque", 8500, 0), ("Tom", "cheque", 8500, 1), ("Tom", "cheque", 8500, 2), ("Léa", "cheque", 10000, 1)].into_iter().enumerate() {
+        let (adh, fam, du): (i64, i64, i64) = sqlx::query_as("SELECT a.id, p.famille_id, (SELECT sum(centimes)::bigint FROM adhesion_ligne WHERE adhesion_id = a.id) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $1 AND a.saison_id = $2").bind(prenom).bind(saison).fetch_one(&mut *tx).await?;
+        let m = if m == 0 { du } else { m };
+        let cheque = mode == "cheque";
+        let r: i64 = sqlx::query_scalar("INSERT INTO reglement (famille_id, saison_id, mode, centimes, le, numero, mois, etat, auteur_id, envoi, rang) VALUES ($1,$2,$3,$4, current_date - 30, $5, CASE WHEN $6 THEN (date_trunc('month', current_date) + make_interval(months => $7))::date END, $8, (SELECT min(id) FROM utilisateur), 'demo', $9) RETURNING id")
+            .bind(fam).bind(saison).bind(mode).bind(m).bind(if cheque { format!("00012{rang:02}") } else { String::new() }).bind(cheque).bind(dans).bind(if cheque { "recu" } else { "valide" }).bind(rang as i32).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO affectation (reglement_id, adhesion_id, centimes) VALUES ($1,$2,$3)").bind(r).bind(adh).bind(m).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
