@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "gestion-asso"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -498,6 +498,7 @@ dependencies = [
  "chrono",
  "http-body-util",
  "maud",
+ "pdf-writer",
  "rand",
  "serde",
  "serde_html_form",
@@ -1054,6 +1055,18 @@ dependencies = [
  "base64ct",
  "rand_core",
  "subtle",
+]
+
+[[package]]
+name = "pdf-writer"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ebae694e2aa3805ba367e04697e9b41ebe8954ef86ae32b69534f4829899f3d"
+dependencies = [
+ "bitflags",
+ "itoa",
+ "memchr",
+ "ryu",
 ]
 
 [[package]]

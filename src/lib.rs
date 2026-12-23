@@ -5,6 +5,7 @@ pub mod erreurs;
 pub mod journal;
 pub mod metier;
 pub mod pages;
+pub mod pdf;
 pub mod vues;
 
 use axum::routing::{get, post};
@@ -67,6 +68,12 @@ pub fn application(st: Etat) -> Router {
         .route("/cheques", get(cheques::liste))
         .route("/cheques/deposer", get(cheques::confirmer).post(cheques::deposer))
         .route("/cheques/encaisser/{id}", post(cheques::encaisser))
+        .route("/factures", get(factures::liste).post(factures::creer))
+        .route("/factures/nouvelle", get(factures::nouvelle))
+        .route("/factures/{id}", get(factures::voir))
+        .route("/factures/{id}/pdf", get(factures::pdf))
+        .route("/factures/{id}/avoir", get(factures::demander_avoir).post(factures::avoir))
+        .route("/reglages/association", get(reglages::association).post(reglages::enregistrer_association))
         .route("/presences", get(presences::voir).post(presences::pointer))
         .route("/presences/chercher", get(presences::chercher))
         .route("/presences/invite", post(presences::invite))

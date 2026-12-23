@@ -44,7 +44,7 @@ impl Nav {
         let vers = t("location").or(t("hx-redirect")).unwrap_or_default();
         let cookie = t("set-cookie").map(|c| c.split(';').next().unwrap().to_string());
         let code = r.status();
-        let corps = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        let corps = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned();
         Reponse { code, vers, cookie, corps }
     }
     async fn get(&self, u: &str) -> Reponse {
@@ -521,4 +521,83 @@ async fn appel_des_presences(_: PgPoolOptions, o: PgConnectOptions) {
     assert!(!simple.get(&format!("/presences/contact/{chloe}")).await.corps.contains("arachides"));
     assert!(!simple.get(&page).await.corps.contains("info santé"));
     assert!(n.post("/reglages/creneau", &[("id", &k), ("jour", &jour), ("debut", "17:30"), ("fin", "18:30"), ("cours", "Baby"), ("lieu", "2"), ("actif", "1")]).await.corps.contains("Des présences existent"));
+}
+
+#[sqlx::test]
+async fn tarifs_de_la_prochaine_saison(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let annee = nombre(&n.db, "SELECT max(annee)::bigint FROM saison").await;
+    let eveil = nombre(&n.db, "SELECT id FROM categorie WHERE nom = 'Éveil'").await.to_string();
+    // Cette saison : licence comprise. La prochaine : licence à part, offerte à l'Éveil.
+    let t = vec![("base", "215"), ("reduit", "35"), ("fratrie", "15"), ("pass", "50"), ("plancher", "0"), ("cumul", "1"), ("fed", "FFJDA"), ("prix", "0"), ("fed", "FFCO"), ("prix", "0"), ("reduit_cat", &eveil), ("appliquer", "1")];
+    n.post("/reglages/tarifs", &t).await;
+    assert!(n.get("/reglages/tarifs?saison=prochaine").await.corps.contains(&format!("Tarifs {}-{}", annee + 1, annee + 2)));
+    assert_eq!(nombre(&n.db, "SELECT max(annee)::bigint FROM saison").await, annee, "regarder ne crée rien");
+    let p = vec![("saison", "prochaine"), ("base", "180"), ("reduit", "20"), ("fratrie", "15"), ("pass", "50"), ("plancher", "0"), ("cumul", "1"), ("fed", "FFJDA"), ("prix", "42"), ("fed", "FFCO"), ("prix", "36"), ("offerte_cat", &eveil), ("appliquer", "1")];
+    assert_eq!(n.post("/reglages/tarifs", &p).await.vers, "/reglages?m=prochaine");
+    assert_eq!(n.post("/reglages/tarifs", &p).await.vers, "/reglages?m=prochaine");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM saison").await, 3, "une seule saison préparée");
+    assert_eq!((du(&n.db, "Inès").await, du(&n.db, "Hugo").await), (21500, 16500), "saison en cours intacte, tarif réduit compris");
+    n.post("/adherents/nouveau", &{ let mut f = fiche("Zoé", "", "z@x.fr"); f.push(("federation", "FFJDA")); f }).await;
+    assert_eq!(du(&n.db, "Zoé").await, 21500, "nouvelle inscription : tarif actuel");
+    // Ouverture : les tarifs préparés s'appliquent.
+    n.post("/reglages/saison", &[("annee", &(annee + 1).to_string())]).await;
+    let id = personne(&n.db, "Inès").await;
+    let f = vec![("version", "1"), ("prenom", "Inès"), ("nom", "Moreau"), ("naissance", "2013-11-20"), ("grade", "Bleue"), ("lieu", "1"), ("responsable", "Julien Moreau"), ("tel1", "06"), ("email", "moreau@exemple.fr"), ("federation", "FFJDA"), ("reglement", "1")];
+    assert!(n.post(&format!("/adherents/{id}/reinscrire"), &f).await.vers.ends_with("?m=reinscrit"));
+    assert_eq!(du(&n.db, "Inès").await, 21500 + 18000 + 4200, "les deux saisons");
+}
+
+#[sqlx::test]
+async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let (lina, adam, tom) = (adhesion(&n.db, "Lina").await.to_string(), adhesion(&n.db, "Adam").await.to_string(), adhesion(&n.db, "Tom").await.to_string());
+    let (pl, pt) = (personne(&n.db, "Lina").await.to_string(), personne(&n.db, "Tom").await.to_string());
+    assert!(n.get(&format!("/factures/nouvelle?personne={pl}")).await.corps.contains("495\u{a0}€"));
+    let vu = n.get(&format!("/factures/nouvelle?personne={pl}&choisi=1&ids={lina}")).await.corps;
+    assert!(vu.contains("255\u{a0}€") && !vu.contains("495\u{a0}€"), "une seule personne cochée");
+    let famille = [("personne", pl.as_str()), ("ids", &lina), ("ids", &adam)];
+    let toms = [("personne", pt.as_str()), ("ids", tom.as_str())];
+    // Créations simultanées : numéros qui se suivent, jamais deux fois la même personne.
+    let (a, b, c) = tokio::join!(n.post("/factures", &famille), n.post("/factures", &famille), n.post("/factures", &toms));
+    assert_eq!([&a, &b].iter().filter(|r| r.vers.starts_with("/factures/")).count(), 1, "{} {}", a.corps, b.corps);
+    assert!(c.vers.starts_with("/factures/"));
+    let rangs: Vec<i32> = sqlx::query_scalar("SELECT rang FROM facture ORDER BY rang").fetch_all(&n.db).await.unwrap();
+    assert_eq!(rangs, [1, 2]);
+    // Un refus ne consomme pas de numéro, et on ne facture pas la famille d'un autre.
+    assert_eq!(n.post("/factures", &[("personne", &pt), ("ids", &lina)]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    // Tom a remis ses chèques : acquittée tout de suite, puis à régler si l'un est annulé.
+    let ft = c.vers.split('?').next().unwrap().to_string();
+    assert!(n.get(&ft).await.corps.contains("Acquittée"));
+    let cheque: i64 = sqlx::query_scalar("SELECT min(reglement_id) FROM affectation WHERE adhesion_id = $1").bind(tom.parse::<i64>().unwrap()).fetch_one(&n.db).await.unwrap();
+    n.post(&format!("/paiements/{cheque}/annuler"), &[("motif", "Erreur")]).await;
+    assert!(n.get(&ft).await.corps.contains("Reste à régler"));
+    assert!(n.get("/factures?etat=acquittees").await.corps.contains("Aucune facture"));
+    assert!(n.get("/factures?q=ADAM").await.corps.contains("Lina Roux, Adam Roux"));
+    // La facture reste telle quelle quand la fiche change.
+    let t = [("base", "300"), ("reduit", "0"), ("fratrie", "0"), ("pass", "0"), ("plancher", "0"), ("appliquer", "1")];
+    n.post("/reglages/tarifs", &t).await;
+    let vu = n.get(&ft).await.corps;
+    assert!(vu.contains("215\u{a0}€") && vu.contains("Le montant dû a changé"));
+    // Avoir : motif obligatoire, une seule fois, puis nouvelle facture possible.
+    let url = format!("{ft}/avoir");
+    assert_eq!(n.post(&url, &[("motif", " ")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let (x, y) = tokio::join!(n.post(&url, &[("motif", "Tarif changé")]), n.post(&url, &[("motif", "Tarif changé")]));
+    assert!(x.vers.starts_with("/factures/") && y.vers.starts_with("/factures/"));
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM facture WHERE avoir_de IS NOT NULL").await, 1);
+    assert_eq!(nombre(&n.db, "SELECT sum(total)::bigint FROM facture WHERE id = 0 OR avoir_de IS NOT NULL").await, -25500);
+    assert!(n.post("/factures", &toms).await.vers.starts_with("/factures/"));
+    assert_eq!(nombre(&n.db, "SELECT max(rang)::bigint FROM facture").await, 4);
+    let r = n.get(&format!("{ft}/pdf")).await;
+    assert_eq!(r.code, StatusCode::OK);
+    for sql in ["UPDATE facture SET total = 0", "DELETE FROM facture", "DELETE FROM facture_adhesion"] {
+        assert!(sqlx::query(sql).execute(&n.db).await.is_err(), "{sql}");
+    }
+    // Sans adresse, pas de facture.
+    sqlx::query("UPDATE reglages SET adresse = ''").execute(&n.db).await.unwrap();
+    let (pk, k) = (personne(&n.db, "Karim").await.to_string(), adhesion(&n.db, "Karim").await.to_string());
+    assert_eq!(n.post("/factures", &[("personne", &pk), ("ids", &k)]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    n.post("/reglages/association", &[("nom", "Club"), ("adresse", "2 rue <b>\r\n99100 Ville"), ("mentions", "Mention")]).await;
+    let r = n.post("/factures", &[("personne", &pk), ("ids", &k)]).await;
+    assert!(n.get(&r.vers).await.corps.contains("2 rue &lt;b&gt;<br>99100 Ville"));
 }

@@ -74,6 +74,7 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
     let banque: i64 = l.iter().filter(|p| p.compte() && p.etat != "recu").map(|p| part(p.id)).sum();
     let somme = |g: &str| lignes.iter().filter(|x| x.2 == g).map(|x| x.1).sum::<i64>();
     let reste = a.reste();
+    let factures = super::factures::bloc(st, a, modif).await?;
     Ok(html! {
         @if a.adhesion_id.is_none() { div.g.esp { p.empty { "Pas d'inscription cette saison" } } }
         @else {
@@ -92,6 +93,7 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
                 @if l.is_empty() { p.empty { "Aucun paiement enregistré" } }
             }
             @if a.paye > 0 && a.paye != banque { p.foot { "Reçu : " (euros(a.paye)) ", dont " (euros(a.paye - banque)) " en chèques pas encore déposés." } }
+            (factures)
             h2 { "Montant dû " (c.saison) }
             div.g {
                 @for (t, m, _) in &lignes { div.r { div { (t) } span.num { (euros(*m)) } } }

@@ -1,9 +1,9 @@
 # Gestion d'association
 
-Adhérents, familles, tarifs, paiements, chèques, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
+Adhérents, familles, tarifs, paiements, chèques, factures, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.2, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
+> **Version 0.3, à essayer avec des données fictives.** Il manque encore la double authentification, à ajouter avant d'y mettre de vraies données.
 
 ## Essayer avec des données fictives
 
@@ -41,8 +41,8 @@ La base de données n'est jamais accessible de l'extérieur.
 | Rôle | Peut faire |
 |---|---|
 | Administrateur | Tout, dont les comptes, les tarifs et le journal |
-| Trésorier | Adhérents, licences, certificats, paiements, dépôt et rejet des chèques |
-| Saisie | Adhérents, licences, certificats, présences ; enregistrer et annuler un paiement |
+| Trésorier | Adhérents, licences, certificats, paiements, factures, dépôt et rejet des chèques |
+| Saisie | Adhérents, licences, certificats, présences ; enregistrer et annuler un paiement ; factures et avoirs |
 | Lecture | Consulter |
 | Professeur | Faire l'appel, voir téléphone et santé des participants |
 

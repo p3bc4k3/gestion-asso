@@ -37,6 +37,7 @@ pub fn ic(n: &str) -> Markup {
         "suivant" => r#"<path d="M9 5l7 7-7 7"/>"#,
         "presences" => r#"<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4M9 15.5l2 2 4-4"/>"#,
         "cheques" => r#"<rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 10h7M6 14h4M15 14.5l1.5-1.5 1.5 1.5"/>"#,
+        "facture" => r#"<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h5"/>"#,
         "crayon" => r#"<path d="M4 20l1-5L16 4l4 4L9 19z"/>"#,
         "ajouter" => r#"<path d="M12 5v14M5 12h14"/>"#,
         "reglages" => r#"<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>"#,
@@ -84,6 +85,10 @@ fn message(code: &str) -> Option<&'static str> {
         "compte" => "Compte enregistré",
         "tarifs" => "Tarifs enregistrés",
         "lieu" => "Lieu ajouté",
+        "facture" => "Facture créée",
+        "avoir" => "Avoir créé",
+        "association" => "Coordonnées enregistrées",
+        "prochaine" => "Tarifs de la prochaine saison enregistrés",
         "paye" => "Paiement enregistré",
         "annule" => "Paiement annulé",
         "rejete" => "Chèque marqué rejeté",
@@ -115,7 +120,7 @@ impl<'a> Cadre<'a> {
     }
     pub fn page(self, titre: &str, contenu: Markup) -> Markup {
         let lien = |cle: &str, href: &str, icone: &str, t: &str, classe: &str, a: Action| {
-            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
+            let ici = self.section == cle || (cle == "plus" && matches!(self.section, "validations" | "factures" | "reinscriptions" | "utilisateurs" | "reglages" | "journal"));
             html! { @if self.u.peut(a) { a class=(classe) href=(href) aria-current=[ici.then_some("page")] { (ic(icone)) (t) } } }
         };
         html! {
@@ -130,6 +135,7 @@ impl<'a> Cadre<'a> {
                         (lien("presences", "/presences", "presences", "Présences", "", Action::Presences))
                         (lien("cheques", "/cheques", "cheques", "Chèques", "", Action::ModifierAdherents))
                         (lien("validations", "/validations/licences", "licence", "Licences", "d", Action::ModifierAdherents))
+                        (lien("factures", "/factures", "facture", "Factures", "d", Action::ModifierAdherents))
                         (lien("reinscriptions", "/reinscriptions", "revenir", "Réinscriptions", "d", Action::ModifierAdherents))
                         (lien("utilisateurs", "/utilisateurs", "cle", "Comptes", "d", Action::Administrer))
                         (lien("reglages", "/reglages", "reglages", "Réglages", "d", Action::Administrer))

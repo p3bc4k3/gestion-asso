@@ -41,9 +41,10 @@ pub struct Contexte {
 }
 impl Contexte {
     pub async fn charger(db: &PgPool) -> sqlx::Result<Contexte> {
-        Self::lire(&mut *db.acquire().await?).await
+        Self::lire(&mut *db.acquire().await?, None).await
     }
-    pub async fn lire(db: &mut sqlx::PgConnection) -> sqlx::Result<Contexte> {
+    /// Réglages d'une saison, ou de celle en cours.
+    pub async fn lire(db: &mut sqlx::PgConnection, saison: Option<i64>) -> sqlx::Result<Contexte> {
         #[derive(sqlx::FromRow)]
         struct Rangee {
             id: i64,
@@ -53,10 +54,12 @@ impl Contexte {
             tarif: Tarif,
             grades: Vec<String>,
             grades_reduits: Vec<String>,
+            cat_reduites: Vec<i64>,
+            cat_offertes: Vec<i64>,
             federations: Vec<String>,
             prix_licences: Json<BTreeMap<String, i64>>,
         }
-        let r: Rangee = sqlx::query_as("SELECT s.*, r.grades, r.grades_reduits, r.federations FROM reglages r JOIN saison s ON s.id = r.saison_id").fetch_one(&mut *db).await?;
+        let r: Rangee = sqlx::query_as("SELECT s.*, r.grades, r.federations FROM reglages r JOIN saison s ON s.id = coalesce($1, r.saison_id)").bind(saison).fetch_one(&mut *db).await?;
         Ok(Contexte {
             saison_id: r.id,
             saison: r.libelle,
@@ -66,7 +69,7 @@ impl Contexte {
             grades_reduits: r.grades_reduits,
             federations: r.federations,
             prix: r.prix_licences.0,
-            categories: sqlx::query_as("SELECT id, nom, age_min, age_max, cours, tarif_reduit, licence_offerte FROM categorie ORDER BY age_min").fetch_all(&mut *db).await?,
+            categories: sqlx::query_as("SELECT id, nom, age_min, age_max, cours, id = ANY($1) AS tarif_reduit, id = ANY($2) AS licence_offerte FROM categorie ORDER BY age_min").bind(&r.cat_reduites).bind(&r.cat_offertes).fetch_all(&mut *db).await?,
             lieux: sqlx::query_as("SELECT id, nom FROM lieu ORDER BY id").fetch_all(&mut *db).await?,
         })
     }

@@ -38,6 +38,7 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
     sqlx::query("UPDATE saison SET reduit=-3500, fratrie=-1500, pass=-5000, prix_licences='{\"FFJDA\": 4000, \"FFCO\": 3000}' WHERE id=$1").bind(saison).execute(&mut *tx).await?;
     let passee: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base) SELECT (annee-1) || '-' || annee, annee-1, base FROM saison WHERE id=$1 RETURNING id").bind(saison).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO utilisateur (nom, email, mot_de_passe, role, sante) VALUES ('Camille Démo',$1,$2,'admin',true)").bind(EMAIL).bind(mdp).execute(&mut *tx).await?;
+    sqlx::query("UPDATE reglages SET adresse = $1, identifiant = $2, contact = $3").bind("1 rue du Dojo\n99100 Villefictive").bind("RNA W000000000 (exemple)").bind("contact@exemple.fr").execute(&mut *tx).await?;
     tx.commit().await?;
 
     let c = Contexte::charger(db).await?;

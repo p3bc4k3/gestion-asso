@@ -1,6 +1,6 @@
 [package]
 name = "gestion-asso"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Gestion d'association : adhérents, licences, réinscriptions"
 publish = false
@@ -12,6 +12,7 @@ axum = "0.8"
 axum-extra = { version = "0.10", features = ["form", "query"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 maud = { version = "0.27", features = ["axum"] }
+pdf-writer = "0.16.0"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_html_form = "0.2"

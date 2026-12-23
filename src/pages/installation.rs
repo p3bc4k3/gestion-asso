@@ -132,11 +132,10 @@ pub async fn creer_association(c: &mut sqlx::PgConnection, nom: &str, judo: bool
     } else {
         (&[], &[], &[])
     };
-    sqlx::query("INSERT INTO reglages (id, nom, saison_id, grades, grades_reduits, federations) VALUES (1,$1,$2,$3,$4,$5)")
+    sqlx::query("INSERT INTO reglages (id, nom, saison_id, grades, federations) VALUES (1,$1,$2,$3,$4)")
         .bind(nom)
         .bind(saison)
         .bind(grades)
-        .bind(reduits)
         .bind(feds)
         .execute(&mut *c)
         .await?;
@@ -157,11 +156,13 @@ pub async fn creer_association(c: &mut sqlx::PgConnection, nom: &str, judo: bool
     } else {
         &[("Enfants", 0, 11, "Enfants", false), ("Ados", 12, 17, "Ados", false), ("Adultes", 18, 130, "Adultes", false)]
     };
+    let mut reduites: Vec<i64> = vec![];
     for (n, a, b, cours, r) in cats {
-        sqlx::query("INSERT INTO categorie (nom, age_min, age_max, cours, tarif_reduit) VALUES ($1,$2,$3,$4,$5)")
-            .bind(n).bind(a).bind(b).bind(cours).bind(r)
-            .execute(&mut *c)
-            .await?;
+        let id: i64 = sqlx::query_scalar("INSERT INTO categorie (nom, age_min, age_max, cours) VALUES ($1,$2,$3,$4) RETURNING id").bind(n).bind(a).bind(b).bind(cours).fetch_one(&mut *c).await?;
+        if *r {
+            reduites.push(id);
+        }
     }
+    sqlx::query("UPDATE saison SET cat_reduites = $1, grades_reduits = $2 WHERE id = $3").bind(reduites).bind(reduits).bind(saison).execute(&mut *c).await?;
     Ok(saison)
 }

@@ -60,7 +60,7 @@ pub async fn plus(State(st): State<Etat>, Extension(u): Extension<Utilisateur>) 
     Ok(cadre.page("Plus", html! {
         h1 { "Plus" }
         div.g.esp {
-            @for (h, i, t, a) in [("/validations/licences", "licence", "Licences et certificats", Action::ModifierAdherents), ("/reinscriptions", "revenir", "Réinscriptions", Action::ModifierAdherents), ("/utilisateurs", "cle", "Comptes", Action::Administrer), ("/reglages", "reglages", "Réglages", Action::Administrer), ("/journal", "journal", "Journal", Action::Administrer)] {
+            @for (h, i, t, a) in [("/factures", "facture", "Factures", Action::ModifierAdherents), ("/validations/licences", "licence", "Licences et certificats", Action::ModifierAdherents), ("/reinscriptions", "revenir", "Réinscriptions", Action::ModifierAdherents), ("/utilisateurs", "cle", "Comptes", Action::Administrer), ("/reglages", "reglages", "Réglages", Action::Administrer), ("/journal", "journal", "Journal", Action::Administrer)] {
                 @if u.peut(a) { a.r href=(h) { span.bl { (ic(i)) } div { strong { (t) } } (ic("suite")) } }
             }
             div.r { div { strong { (u.nom) } small { (u.email) ", " (u.role.libelle()) } } }
