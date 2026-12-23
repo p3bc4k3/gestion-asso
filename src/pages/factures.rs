@@ -385,7 +385,8 @@ async fn reglements(st: &Etat, f: &Facture) -> sqlx::Result<Vec<(Paiement, i64)>
     Ok(l.into_iter().map(|p| { let m = parts.iter().find(|x| x.0 == p.id).map_or(0, |x| x.1); (p, m) }).collect())
 }
 fn libelle_paiement(p: &Paiement) -> String {
-    format!("{}{}, reçu le {}", p.mode(), if p.numero.is_empty() { String::new() } else { format!(" n° {}", p.numero) }, date(p.le))
+    // Sans le numéro du chèque : il reste visible dans les paiements, pas sur la facture.
+    format!("{}, reçu le {}", p.mode(), date(p.le))
 }
 pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Query(d): Query<Demande>) -> Resultat {
     let f = une(&st, id).await?;

@@ -1,6 +1,6 @@
 [package]
 name = "gestion-asso"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 description = "Gestion d'association : adhérents, licences, réinscriptions"
 publish = false

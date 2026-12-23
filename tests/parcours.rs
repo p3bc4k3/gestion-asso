@@ -572,7 +572,8 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     assert_eq!(n.post("/factures", &[("personne", &pt), ("ids", &lina)]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
     // Tom a remis ses chèques : acquittée tout de suite, puis à régler si l'un est annulé.
     let ft = c.vers.split('?').next().unwrap().to_string();
-    assert!(n.get(&ft).await.corps.contains("Acquittée"));
+    let vu = n.get(&ft).await.corps;
+    assert!(vu.contains("Acquittée") && vu.contains("Chèque, reçu le") && !vu.contains("00012"), "pas de numéro de chèque");
     let cheque: i64 = sqlx::query_scalar("SELECT min(reglement_id) FROM affectation WHERE adhesion_id = $1").bind(tom.parse::<i64>().unwrap()).fetch_one(&n.db).await.unwrap();
     n.post(&format!("/paiements/{cheque}/annuler"), &[("motif", "Erreur")]).await;
     assert!(n.get(&ft).await.corps.contains("À régler"));
