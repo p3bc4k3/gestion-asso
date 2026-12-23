@@ -89,3 +89,48 @@ function montrer(e) {
 }
 for (const t of ['pointermove', 'pointerdown', 'focusin']) document.addEventListener(t, montrer);
 document.addEventListener('scroll', () => { const b = document.getElementById('bulle'); if (b) b.hidden = true; }, true);
+
+// Couleurs de la facture : la page interdit les styles en ligne, on les pose donc ici.
+function colorer() {
+  for (const f of document.querySelectorAll('.fac')) for (const n of ['c1', 'c2', 'c3']) f.style.setProperty('--' + n, f.dataset[n]);
+}
+colorer();
+document.addEventListener('htmx:afterSwap', colorer);
+
+// Logo et tampon : marges vides retirées et taille réduite avant l'envoi.
+async function preparer(fichier) {
+  const i = await createImageBitmap(fichier), t = document.createElement('canvas');
+  let k = Math.min(1, 1100 / Math.max(i.width, i.height));
+  t.width = Math.max(1, i.width * k | 0); t.height = Math.max(1, i.height * k | 0);
+  const c = t.getContext('2d', { willReadFrequently: true });
+  c.drawImage(i, 0, 0, t.width, t.height);
+  const d = c.getImageData(0, 0, t.width, t.height).data;
+  let g = t.width, h = t.height, r = -1, b = -1;
+  for (let y = 0; y < t.height; y++) for (let x = 0; x < t.width; x++) {
+    const p = (y * t.width + x) * 4;
+    if (d[p + 3] > 12 && Math.min(d[p], d[p + 1], d[p + 2]) < 245) { g = Math.min(g, x); r = Math.max(r, x); h = Math.min(h, y); b = Math.max(b, y); }
+  }
+  if (r < 0) throw new Error('image vide');
+  for (k = 1; ; k *= .8) {
+    const s = document.createElement('canvas');
+    s.width = Math.max(1, (r - g + 1) * k | 0); s.height = Math.max(1, (b - h + 1) * k | 0);
+    s.getContext('2d').drawImage(t, g, h, r - g + 1, b - h + 1, 0, 0, s.width, s.height);
+    const u = s.toDataURL('image/png');
+    if (u.length < 650000 || s.width < 50) return u;
+  }
+}
+function poser(n, valeur, vue) {
+  const f = document.getElementById('fm'), a = f.querySelector(`[data-apercu=${n}]`);
+  f.querySelector(`[data-valeur=${n}]`).value = valeur;
+  a.hidden = f.querySelector(`[data-retirer=${n}]`).hidden = !vue;
+  if (vue) a.src = vue;
+}
+document.addEventListener('change', async e => {
+  const n = e.target.dataset?.image, f = e.target.files?.[0];
+  if (!n || !f) return;
+  try { const u = await preparer(f); poser(n, u, u); } catch { e.target.value = ''; dire('Cette image ne peut pas être lue. Essayez un PNG ou un JPEG.'); }
+});
+document.addEventListener('click', e => {
+  const n = e.target.dataset?.retirer;
+  if (n) { document.querySelector(`[data-image=${n}]`).value = ''; poser(n, 'retirer', ''); }
+});

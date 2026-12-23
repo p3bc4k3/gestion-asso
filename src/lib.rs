@@ -84,6 +84,8 @@ pub fn application(st: Etat) -> Router {
         .route("/factures/{id}", get(factures::voir))
         .route("/factures/{id}/pdf", get(factures::pdf))
         .route("/factures/{id}/avoir", get(factures::demander_avoir).post(factures::avoir))
+        .route("/image/{id}", get(factures::image))
+        .route("/reglages/facture", get(reglages::modele).post(reglages::enregistrer_modele))
         .route("/reglages/association", get(reglages::association).post(reglages::enregistrer_association))
         .route("/rappels", get(rappels::liste).post(rappels::envoyer))
         .route("/rappels/message", get(rappels::message))

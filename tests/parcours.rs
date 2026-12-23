@@ -575,7 +575,7 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     assert!(n.get(&ft).await.corps.contains("Acquittée"));
     let cheque: i64 = sqlx::query_scalar("SELECT min(reglement_id) FROM affectation WHERE adhesion_id = $1").bind(tom.parse::<i64>().unwrap()).fetch_one(&n.db).await.unwrap();
     n.post(&format!("/paiements/{cheque}/annuler"), &[("motif", "Erreur")]).await;
-    assert!(n.get(&ft).await.corps.contains("Reste à régler"));
+    assert!(n.get(&ft).await.corps.contains("À régler"));
     assert!(n.get("/factures?etat=acquittees").await.corps.contains("Aucune facture"));
     assert!(n.get("/factures?q=ADAM").await.corps.contains("Lina Roux, Adam Roux"));
     // La facture reste telle quelle quand la fiche change.
@@ -603,7 +603,7 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     assert_eq!(n.post("/factures", &[("personne", &pk), ("ids", &k)]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
     n.post("/reglages/association", &[("nom", "Club"), ("adresse", "2 rue <b>\r\n99100 Ville"), ("mentions", "Mention")]).await;
     let r = n.post("/factures", &[("personne", &pk), ("ids", &k)]).await;
-    assert!(n.get(&r.vers).await.corps.contains("2 rue &lt;b&gt;<br>99100 Ville"));
+    assert!(n.get(&r.vers).await.corps.contains("<dd>2 rue &lt;b&gt;</dd>"));
 }
 
 /// Faux serveur d'e-mails : garde les messages reçus et refuse les adresses « refuse@ ».
@@ -873,4 +873,55 @@ async fn statistiques_a_composer(_: PgPoolOptions, o: PgConnectOptions) {
         assert!(n.get(u).await.corps.starts_with("%PDF"), "{u}");
     }
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE objet = 'statistiques'").await, 3);
+}
+
+#[sqlx::test]
+async fn modele_de_facture(_: PgPoolOptions, o: PgConnectOptions) {
+    use base64::Engine;
+    let n = pret(o).await;
+    let image = |c: [u8; 3]| {
+        let mut o = vec![];
+        let mut e = png::Encoder::new(&mut o, 4, 2);
+        e.set_color(png::ColorType::Rgb);
+        e.write_header().unwrap().write_image_data(&c.repeat(8)).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(o))
+    };
+    let bleu = image([0, 0, 200]);
+    let modele = |logo: &'static str| [("nom", "#6d64e8"), ("titre", "#283592"), ("accent", "#e01b84"), ("cotisation", "Cotisation Judo"), ("dernier", "14"), ("tampon", ""), ("logo", logo)];
+    // Réservé à l'administrateur ; image, couleur et numéro vérifiés.
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    assert_eq!(saisie.post("/reglages/facture", &modele("")).await.code, StatusCode::FORBIDDEN);
+    assert_eq!(n.post("/reglages/facture", &modele("data:image/png;base64,AAAA")).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut faux = modele("");
+    faux[0].1 = "red;}";
+    assert_eq!(n.post("/reglages/facture", &faux).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let bon: Vec<(&str, &str)> = modele("").into_iter().filter(|x| x.0 != "logo").chain([("logo", bleu.as_str())]).collect();
+    assert_eq!(n.post("/reglages/facture", &bon).await.vers, "/reglages?m=association");
+    // La suite de l'ancien outil continue, sans trou.
+    let facture = async |p: &str| {
+        let r = n.post("/factures", &[("personne", personne(&n.db, p).await.to_string().as_str()), ("ids", adhesion(&n.db, p).await.to_string().as_str())]).await.vers;
+        r.split('?').next().unwrap().to_string()
+    };
+    let an = auj()[..4].to_string();
+    let pl = personne(&n.db, "Lina").await;
+    assert!(n.get(&format!("/factures/nouvelle?personne={pl}")).await.corps.contains(&format!("Facture : {an}-0015")));
+    let (lina, tom) = (facture("Lina").await, facture("Tom").await);
+    let vu = n.get(&lina).await.corps;
+    assert!(vu.contains(&format!("Facture : {an}-0015")) && vu.contains("Cotisation Judo — ") && vu.contains("/image/1") && vu.contains("#283592"));
+    assert!(n.get(&tom).await.corps.contains(&format!("{an}-0016")));
+    let r = n.get("/image/1").await;
+    assert_eq!(r.code, StatusCode::OK);
+    // Le logo changé ne touche pas une facture existante.
+    n.post("/reglages/facture", &modele("retirer")).await;
+    assert!(n.get(&lina).await.corps.contains("/image/1"));
+    assert!(!n.get(&facture("Karim").await).await.corps.contains("/image/"));
+    assert!(sqlx::query("DELETE FROM image").execute(&n.db).await.is_err());
+    // Une seule page, même avec beaucoup de lignes, de règlements et de mentions.
+    let adam = adhesion(&n.db, "Adam").await;
+    sqlx::query("INSERT INTO adhesion_ligne (adhesion_id, genre, libelle, centimes) SELECT $1, 'cotisation', 'Ajustement ' || i, 100 FROM generate_series(1, 90) i").bind(adam).execute(&n.db).await.unwrap();
+    sqlx::query("UPDATE reglages SET mentions = $1, adresse = $2").bind("Mention légale assez longue\n".repeat(35)).bind("Une ligne\n".repeat(20)).execute(&n.db).await.unwrap();
+    for f in [facture("Adam").await, lina, tom] {
+        let r = n.get(&format!("{f}/pdf")).await;
+        assert!(r.corps.contains("/Count 1\n") || r.corps.contains("/Count 1>>") || r.corps.contains("/Count 1 "), "{f}");
+    }
 }

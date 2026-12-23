@@ -6,7 +6,8 @@ use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::adherents::{ADHERENT, Adherent, Categorie, Contexte};
+use super::adherents::{ADHERENT, Adherent, Categorie, Contexte, auj};
+use super::factures::Presentation;
 use super::presences::planning;
 use super::saisie::recalculer;
 use crate::courrier::Courrier;
@@ -88,6 +89,7 @@ pub async fn voir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, 
         div.g {
             div.r { div { (nom) br; small.att[adresse.is_empty()] { (if adresse.is_empty() { "Adresse à compléter avant la première facture" } else { &adresse }) } } }
             button.r.t hx-get="/reglages/association" hx-target="#dlg" { "Modifier les coordonnées et mentions" }
+            button.r.t hx-get="/reglages/facture" hx-target="#dlg" { "Logo, couleurs et numérotation" }
         }
         h2 { "E-mails" }
         div.g { button.r hx-get="/reglages/courriel" hx-target="#dlg" { div { "Envoi des factures et rappels" br; small { (match &*st.courrier { Courrier::Essai(None) => "Essai : aucun e-mail ne part".to_string(), Courrier::Essai(Some(s)) => format!("Essai, configuré avec {}", s.adresse), Courrier::Absent => "Pas encore configuré".into(), Courrier::Smtp(s) => format!("Depuis {}", s.adresse) }) } } (ic("suite")) } }
@@ -250,11 +252,13 @@ pub struct Association {
     adresse: String,
     identifiant: String,
     contact: String,
+    #[serde(default)]
+    telephone: String,
     mentions: String,
 }
 fn vue_association(a: &Association, e: Option<&str>) -> Markup {
     feuille("Association", Some("/reglages/association"), e, html! {
-        div.g { (champ("nom", "Nom", &a.nom, "text", true)) (champ("identifiant", "SIRET ou RNA", &a.identifiant, "text", false)) (champ("contact", "Contact", &a.contact, "text", false)) }
+        div.g { (champ("nom", "Nom", &a.nom, "text", true)) (champ("identifiant", "SIRET ou RNA", &a.identifiant, "text", false)) (champ("telephone", "Téléphone", &a.telephone, "tel", false)) (champ("contact", "E-mail de contact", &a.contact, "text", false)) }
         h2 { "Adresse" }
         textarea.bas name="adresse" required maxlength="300" aria-label="Adresse" placeholder="Rue, puis code postal et ville à la ligne" { (a.adresse) }
         h2 { "Mentions en bas de facture" }
@@ -264,19 +268,19 @@ fn vue_association(a: &Association, e: Option<&str>) -> Markup {
     })
 }
 pub async fn association(State(st): State<Etat>) -> Resultat {
-    let a: Association = sqlx::query_as("SELECT nom, adresse, identifiant, contact, mentions FROM reglages").fetch_one(&st.db).await?;
+    let a: Association = sqlx::query_as("SELECT nom, adresse, identifiant, contact, telephone, mentions FROM reglages").fetch_one(&st.db).await?;
     Ok(vue_association(&a, None).into_response())
 }
 pub async fn enregistrer_association(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Form(a): Form<Association>) -> Resultat {
     let net = |s: &str, max: usize| s.trim().replace("\r\n", "\n").chars().filter(|c| !c.is_control() || *c == '\n').take(max).collect::<String>();
     let ligne = |s: &str, max: usize| net(s, max).replace('\n', " ");
-    let a = Association { nom: ligne(&a.nom, 120), adresse: net(&a.adresse, 300), identifiant: ligne(&a.identifiant, 80), contact: ligne(&a.contact, 120), mentions: net(&a.mentions, 1000) };
+    let a = Association { nom: ligne(&a.nom, 120), adresse: net(&a.adresse, 300), identifiant: ligne(&a.identifiant, 80), contact: ligne(&a.contact, 120), telephone: ligne(&a.telephone, 30), mentions: net(&a.mentions, 1000) };
     if a.nom.is_empty() || a.adresse.is_empty() {
         return Ok(a_corriger(vue_association(&a, Some("Indiquez le nom et l'adresse."))));
     }
     let mut tx = st.db.begin().await?;
-    let avant: Association = sqlx::query_as("SELECT nom, adresse, identifiant, contact, mentions FROM reglages FOR UPDATE").fetch_one(&mut *tx).await?;
-    sqlx::query("UPDATE reglages SET nom=$1, adresse=$2, identifiant=$3, contact=$4, mentions=$5").bind(&a.nom).bind(&a.adresse).bind(&a.identifiant).bind(&a.contact).bind(&a.mentions).execute(&mut *tx).await?;
+    let avant: Association = sqlx::query_as("SELECT nom, adresse, identifiant, contact, telephone, mentions FROM reglages FOR UPDATE").fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE reglages SET nom=$1, adresse=$2, identifiant=$3, contact=$4, mentions=$5, telephone=$6").bind(&a.nom).bind(&a.adresse).bind(&a.identifiant).bind(&a.contact).bind(&a.mentions).bind(&a.telephone).execute(&mut *tx).await?;
     journal::ecrire(&mut tx, Some(u.id), "modification", "association", None, json!({"avant": avant, "apres": a})).await?;
     tx.commit().await?;
     Ok(aller("/reglages?m=association"))
@@ -485,4 +489,84 @@ fn resume(d: &Value) -> Option<String> {
         l.insert(0, t.into());
     }
     (!l.is_empty()).then(|| l.join(" · "))
+}
+
+// ---- Présentation des factures ----
+#[derive(Deserialize)]
+pub struct Modele {
+    nom: String,
+    titre: String,
+    accent: String,
+    cotisation: String,
+    dernier: String,
+    /// Vide : inchangé. « retirer » : enlevé. Sinon l'image, préparée par le navigateur.
+    #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    tampon: String,
+}
+async fn lire_modele(st: &Etat) -> sqlx::Result<(Presentation, i32)> {
+    let (p, n): (sqlx::types::Json<Presentation>, i32) = sqlx::query_as("SELECT presentation, CASE WHEN facture_annee = $1 THEN facture_rang ELSE 0 END FROM reglages").bind(chrono::Datelike::year(&auj())).fetch_one(&st.db).await?;
+    Ok((p.0, n))
+}
+fn vue_modele(p: &Presentation, dernier: &str, e: Option<&str>) -> Markup {
+    let image = |nom: &str, titre: &str, id: Option<i64>| html! {
+        div.f.img { span { (titre) } img data-apercu=(nom) src=[id.map(|i| format!("/image/{i}"))] alt="" hidden[id.is_none()];
+            label.t { "Choisir" input type="file" id={"i-" (nom)} accept="image/*" data-image=(nom) aria-label={"Choisir : " (titre)}; } input type="hidden" name=(nom) data-valeur=(nom);
+            button.t.ko type="button" data-retirer=(nom) hidden[id.is_none()] { "Retirer" } }
+    };
+    let couleur = |nom: &str, titre: &str, v: &str| html! { label.f { span { (titre) } input type="color" name=(nom) value=(v); } };
+    feuille("Présentation des factures", Some("/reglages/facture"), e, html! {
+        h2 { "Images" }
+        div.g { (image("logo", "Logo", p.logo)) (image("tampon", "Tampon", p.tampon)) }
+        h2 { "Couleurs" }
+        div.g { (couleur("nom", "Nom de l'association", &p.nom)) (couleur("titre", "Bandeau, titre et tableau", &p.titre)) (couleur("accent", "Date et total", &p.accent)) }
+        h2 { "Textes" }
+        div.g { (champ("cotisation", "Nom de la cotisation", &p.cotisation, "text", true)) }
+        h2 { "Numérotation" }
+        div.g { (champ("dernier", &format!("Dernier numéro de {}", chrono::Datelike::year(&auj())), dernier, "number", true)) }
+        p.foot { "Si vous avez déjà fait des factures cette année avec un autre outil, indiquez le dernier numéro utilisé : la suite continue après lui. Sinon, laissez 0." }
+        button.p.esp { "Enregistrer" }
+        p.foot { "Les factures déjà créées gardent leur présentation." }
+    })
+}
+pub async fn modele(State(st): State<Etat>) -> Resultat {
+    let (p, n) = lire_modele(&st).await?;
+    Ok(vue_modele(&p, &n.to_string(), None).into_response())
+}
+pub async fn enregistrer_modele(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Form(m): Form<Modele>) -> Resultat {
+    use base64::Engine;
+    let couleur = |t: &str| t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit());
+    let (avant, _) = lire_modele(&st).await?;
+    let refuser = |e: &str| Ok(a_corriger(vue_modele(&avant, &m.dernier, Some(e))));
+    let cotisation: String = m.cotisation.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    if ![&m.nom, &m.titre, &m.accent].iter().all(|c| couleur(c)) || cotisation.is_empty() {
+        return refuser("Indiquez trois couleurs et le nom de la cotisation.");
+    }
+    let Some(dernier) = m.dernier.trim().parse::<i32>().ok().filter(|n| (0..1_000_000).contains(n)) else { return refuser("Le dernier numéro doit être un nombre, 0 au minimum.") };
+    let mut images = vec![];
+    for (v, ancien) in [(&m.logo, avant.logo), (&m.tampon, avant.tampon)] {
+        images.push(match v.as_str() {
+            "" => (ancien, None),
+            "retirer" => (None, None),
+            v => {
+                let o = v.strip_prefix("data:image/png;base64,").and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).filter(|o| o.len() < 1_000_000 && crate::pdf::Image::lire(o).is_some());
+                let Some(o) = o else { return refuser("Cette image ne peut pas être lue. Essayez un fichier PNG ou JPEG.") };
+                (None, Some(o))
+            }
+        });
+    }
+    let mut tx = st.db.begin().await?;
+    let mut ids = vec![];
+    for (id, neuve) in images {
+        ids.push(match neuve {
+            Some(o) => Some(sqlx::query_scalar::<_, i64>("INSERT INTO image (png) VALUES ($1) RETURNING id").bind(o).fetch_one(&mut *tx).await?),
+            None => id,
+        });
+    }
+    let p = Presentation { nom: m.nom.clone(), titre: m.titre.clone(), accent: m.accent.clone(), cotisation, logo: ids[0], tampon: ids[1] };
+    sqlx::query("UPDATE reglages SET presentation = $1, facture_annee = $2, facture_rang = $3").bind(sqlx::types::Json(&p)).bind(chrono::Datelike::year(&auj())).bind(dernier).execute(&mut *tx).await?;
+    journal::ecrire(&mut tx, Some(u.id), "modification", "association", None, json!({"avant": avant, "apres": p, "dernier_numero": dernier})).await?;
+    tx.commit().await?;
+    Ok(aller("/reglages?m=association"))
 }

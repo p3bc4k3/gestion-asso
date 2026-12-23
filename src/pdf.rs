@@ -11,11 +11,21 @@ const LARGEURS: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722,
     667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
+/// Les mêmes pour Helvetica-Bold.
+const LARGEURS_GRAS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722,
+    667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
 fn largeur(t: &str, corps: f32) -> f32 {
+    mesurer(t, corps, false)
+}
+pub fn mesurer(t: &str, corps: f32, gras: bool) -> f32 {
+    let l = if gras { &LARGEURS_GRAS } else { &LARGEURS };
     t.chars()
         .map(|c| match c {
-            ' '..='~' => LARGEURS[c as usize - 32],
+            ' '..='~' => l[c as usize - 32],
             '\u{a0}' | '\u{202f}' => 278,
+            '—' | '…' => 1000,
             c if c.is_uppercase() => 722,
             _ => 556,
         } as f32)
@@ -62,15 +72,50 @@ fn couper(t: &str, corps: f32, max: f32) -> Vec<String> {
     l
 }
 
+/// Image opaque, posée sur fond blanc.
+pub struct Image {
+    pub l: u32,
+    pub h: u32,
+    rvb: Vec<u8>,
+}
+impl Image {
+    /// Refuse tout ce qui n'est pas un PNG de taille raisonnable, avant de le décompresser.
+    pub fn lire(octets: &[u8]) -> Option<Image> {
+        let mut d = png::Decoder::new(octets);
+        d.set_transformations(png::Transformations::normalize_to_color8());
+        let mut r = d.read_info().ok()?;
+        let (l, h) = (r.info().width, r.info().height);
+        if l == 0 || h == 0 || l > 1200 || h > 1200 {
+            return None;
+        }
+        let mut t = vec![0; r.output_buffer_size()];
+        let i = r.next_frame(&mut t).ok()?;
+        t.truncate(i.buffer_size());
+        let n = i.color_type.samples();
+        let mut rvb = Vec::with_capacity((l * h * 3) as usize);
+        for p in t.chunks_exact(n) {
+            let (c, a) = match n {
+                1 => ([p[0]; 3], 255),
+                2 => ([p[0]; 3], p[1]),
+                3 => ([p[0], p[1], p[2]], 255),
+                _ => ([p[0], p[1], p[2]], p[3]),
+            };
+            rvb.extend(c.map(|c| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8));
+        }
+        (rvb.len() == (l * h * 3) as usize).then_some(Image { l, h, rvb })
+    }
+}
+
 pub struct Document {
     pages: Vec<Content>,
+    images: Vec<Image>,
     pub y: f32,
     /// Répété en bas de chaque page. Vide : seulement le numéro, s'il y a plusieurs pages.
     pub pied: String,
 }
 impl Default for Document {
     fn default() -> Self {
-        Document { pages: vec![Content::new()], y: HAUT, pied: String::new() }
+        Document { pages: vec![Content::new()], images: vec![], y: HAUT, pied: String::new() }
     }
 }
 impl Document {
@@ -146,10 +191,29 @@ impl Document {
         self.page().restore_state();
     }
     pub fn texte_droite(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3]) {
-        self.texte(x - largeur(t, corps), y, t, corps, gras, c);
+        self.texte(x - mesurer(t, corps, gras), y, t, corps, gras, c);
     }
     pub fn texte_centre(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3]) {
-        self.texte(x - largeur(t, corps) / 2.0, y, t, corps, gras, c);
+        self.texte(x - mesurer(t, corps, gras) / 2.0, y, t, corps, gras, c);
+    }
+    /// Texte réduit, puis coupé en dernier recours, pour tenir dans `max`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texte_ajuste(&mut self, x: f32, y: f32, t: &str, corps: f32, gras: bool, c: [f32; 3], max: f32, a_droite: bool) {
+        let taille = (corps * max / mesurer(t, corps, gras).max(0.1)).clamp(corps * 0.6, corps);
+        let mut t = t.to_string();
+        while t.chars().count() > 1 && mesurer(&t, taille, gras) > max + 0.1 {
+            t = t.chars().take(t.chars().count() - 2).chain(['…']).collect();
+        }
+        if a_droite { self.texte_droite(x, y, &t, taille, gras, c) } else { self.texte(x, y, &t, taille, gras, c) }
+    }
+    /// Image entière dans le cadre, collée en haut et à droite. Rend sa hauteur.
+    pub fn image(&mut self, i: Image, droite: f32, haut: f32, max: (f32, f32)) -> f32 {
+        let k = (max.0 / i.l as f32).min(max.1 / i.h as f32);
+        let (l, h) = (i.l as f32 * k, i.h as f32 * k);
+        let nom = format!("I{}", self.images.len());
+        self.images.push(i);
+        self.page().save_state().transform([l, 0.0, 0.0, h, droite - l, haut - h]).x_object(Name(nom.as_bytes())).restore_state();
+        h
     }
     pub fn rectangle(&mut self, x: f32, y: f32, l: f32, h: f32, c: [f32; 3]) {
         self.page().save_state().set_fill_rgb(c[0], c[1], c[2]).rect(x, y, l, h).fill_nonzero().restore_state();
@@ -247,11 +311,28 @@ impl Document {
             }
             let mut p = pdf.page(r(10 + 2 * i));
             p.parent(r(2)).media_box(Rect::new(0.0, 0.0, 595.0, 842.0)).contents(r(11 + 2 * i));
-            p.resources().fonts().pair(Name(b"N"), r(3)).pair(Name(b"G"), r(4));
+            let mut res = p.resources();
+            res.fonts().pair(Name(b"N"), r(3)).pair(Name(b"G"), r(4));
+            let mut x = res.x_objects();
+            for j in 0..self.images.len() {
+                x.pair(Name(format!("I{j}").as_bytes()), r(10 + 2 * n + j));
+            }
+            x.finish();
+            res.finish();
             p.finish();
             pdf.stream(r(11 + 2 * i), &c.finish());
         }
+        for (j, i) in self.images.iter().enumerate() {
+            let t = miniz_oxide::deflate::compress_to_vec_zlib(&i.rvb, 6);
+            let mut x = pdf.image_xobject(r(10 + 2 * n + j), &t);
+            x.filter(pdf_writer::Filter::FlateDecode);
+            x.width(i.l as i32).height(i.h as i32).bits_per_component(8);
+            x.color_space().device_rgb();
+        }
         pdf.finish()
+    }
+    pub fn nombre_de_pages(&self) -> usize {
+        self.pages.len()
     }
 }
 
