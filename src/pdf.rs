@@ -1,4 +1,5 @@
-//! Petit générateur de PDF : du texte et des traits sur des pages A4, avec les polices de base du format.
+//! Petit générateur de PDF : du texte et des traits sur des pages A4, avec la police Roboto.
+use crate::largeurs;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 
 pub const GAUCHE: f32 = 50.0;
@@ -6,34 +7,14 @@ pub const DROITE: f32 = 545.0;
 const HAUT: f32 = 790.0;
 const BAS: f32 = 70.0;
 
-/// Largeurs de Helvetica pour les caractères 32 à 126, en millièmes de corps.
-const LARGEURS: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722,
-    667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
-];
-/// Les mêmes pour Helvetica-Bold.
-const LARGEURS_GRAS: [u16; 95] = [
-    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722,
-    667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
-];
 fn largeur(t: &str, corps: f32) -> f32 {
     mesurer(t, corps, false)
 }
 pub fn mesurer(t: &str, corps: f32, gras: bool) -> f32 {
-    let l = if gras { &LARGEURS_GRAS } else { &LARGEURS };
-    t.chars()
-        .map(|c| match c {
-            ' '..='~' => l[c as usize - 32],
-            '\u{a0}' | '\u{202f}' => 278,
-            '—' | '…' => 1000,
-            c if c.is_uppercase() => 722,
-            _ => 556,
-        } as f32)
-        .sum::<f32>()
-        * corps
-        / 1000.0
+    let l = if gras { &largeurs::GRAS } else { &largeurs::NORMAL };
+    coder(t).iter().map(|c| l[(*c as usize).max(32) - 32] as f32).sum::<f32>() * corps / 1000.0
 }
-/// Codage attendu par les polices de base. Un caractère absent devient « ? ».
+/// Codage WinAnsi. Un caractère absent devient « ? ».
 fn coder(t: &str) -> Vec<u8> {
     t.chars()
         .map(|c| match c {
@@ -289,8 +270,15 @@ impl Document {
         let n = self.pages.len();
         pdf.catalog(r(1)).pages(r(2));
         pdf.pages(r(2)).kids((0..n).map(|i| r(10 + 2 * i))).count(n as i32);
-        for (i, nom) in [(3, "Helvetica"), (4, "Helvetica-Bold")] {
-            pdf.type1_font(r(i)).base_font(Name(nom.as_bytes())).encoding_predefined(Name(b"WinAnsiEncoding"));
+        for (i, nom, l, police) in [(3, "Roboto-Regular", &largeurs::NORMAL, &include_bytes!("../polices/Roboto-Regular.ttf")[..]), (4, "Roboto-Bold", &largeurs::GRAS, &include_bytes!("../polices/Roboto-Bold.ttf")[..])] {
+            let mut f = pdf.indirect(r(i)).dict();
+            f.pair(Name(b"Type"), Name(b"Font")).pair(Name(b"Subtype"), Name(b"TrueType")).pair(Name(b"BaseFont"), Name(nom.as_bytes())).pair(Name(b"Encoding"), Name(b"WinAnsiEncoding"));
+            f.pair(Name(b"FirstChar"), 32).pair(Name(b"LastChar"), 255).pair(Name(b"FontDescriptor"), r(i + 3));
+            f.insert(Name(b"Widths")).array().items(l.iter().map(|x| *x as i32));
+            f.finish();
+            pdf.font_descriptor(r(i + 3)).name(Name(nom.as_bytes())).flags(pdf_writer::types::FontFlags::NON_SYMBOLIC).bbox(Rect::new(-51.0, -242.0, 928.0, 946.0))
+                .italic_angle(0.0).ascent(928.0).descent(-244.0).cap_height(711.0).stem_v(if i == 3 { 80.0 } else { 140.0 }).font_file2(r(i + 5));
+            pdf.stream(r(i + 5), &miniz_oxide::deflate::compress_to_vec_zlib(police, 6)).filter(pdf_writer::Filter::FlateDecode).pair(Name(b"Length1"), police.len() as i32);
         }
         pdf.document_info(r(5)).title(pdf_writer::TextStr(titre));
         for (i, mut c) in self.pages.into_iter().enumerate() {

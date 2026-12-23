@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.7, à essayer avec des données fictives.**
+> **Version 0.8, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 
@@ -54,7 +54,7 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 
 ### Présentation des factures
 
-*Réglages > Factures > Logo, couleurs et numérotation* : logo, tampon, trois couleurs, nom de la cotisation, et dernier numéro déjà utilisé dans l'année pour continuer la suite d'un autre outil. Une facture tient toujours sur une page et garde la présentation du jour de sa création.
+*Réglages > Factures > Logo, couleurs et numérotation* : logo, tampon, trois couleurs, nom de la cotisation, et dernier numéro déjà utilisé dans l'année pour continuer la suite d'un autre outil. Ces réglages peuvent aussi venir d'un fichier `prive/association.json`, lu par le lanceur d'essai ou par `docker compose run --rm -T app gestion-asso configurer < prive/association.json`. Une facture tient toujours sur une page et garde la présentation du jour de sa création.
 
 ### Copie chiffrée sur un NAS
 
@@ -133,5 +133,7 @@ export DATABASE_URL=postgres://dev:dev@localhost/dev ESSAI_LOCAL=1
 cargo test
 cargo run -- demo && cargo run
 ```
+
+Les PDF utilisent la police Roboto (licence OFL, dans `polices/`).
 
 Fourni sans garantie ni assistance.

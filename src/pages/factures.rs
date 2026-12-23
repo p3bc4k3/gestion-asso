@@ -13,8 +13,8 @@ use super::adherents::{ADHERENT, Adherent, Contexte, auj, inscrits, un};
 use super::paiements::{PAIEMENT, Paiement};
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::{euros, trouve};
-use crate::pdf::{DROITE, Document, GAUCHE, Image};
+use crate::metier::{euros, euros_facture, trouve};
+use crate::pdf::{Document, Image, mesurer};
 use crate::vues::{Cadre, a_corriger, aller, champ, date, feuille, ic, initiales, retour};
 use crate::{Etat, journal};
 
@@ -211,7 +211,7 @@ async fn preparer(c: &mut sqlx::PgConnection, cx: &Contexte, l: &[&Adherent]) ->
     Ok(Contenu {
         association, adresse, identifiant, contact, telephone, mentions, presentation,
         client_email: a.email.clone(),
-        client: if a.responsable.is_empty() { format!("{} {}", a.prenom, a.nom) } else { a.responsable.clone() },
+        client: format!("{} {}", a.nom.to_uppercase(), a.prenom),
         client_adresse: [a.adresse.clone(), format!("{} {}", a.code_postal, a.ville)].iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n"),
         saison: cx.saison.clone(),
         personnes,
@@ -223,7 +223,7 @@ async fn preparer(c: &mut sqlx::PgConnection, cx: &Contexte, l: &[&Adherent]) ->
 fn coordonnees(c: &Contenu) -> Vec<(&'static str, String)> {
     let mut v = vec![];
     for (i, l) in c.adresse.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        v.push((if i == 0 { "Adresse :" } else { "" }, l.to_string()));
+        v.push((if i == 0 { "ADRESSE :" } else { "" }, l.to_string()));
     }
     if !c.identifiant.is_empty() {
         let chiffres = c.identifiant.chars().filter(|x| !x.is_whitespace()).all(|x| x.is_ascii_digit());
@@ -232,7 +232,7 @@ fn coordonnees(c: &Contenu) -> Vec<(&'static str, String)> {
     if !c.telephone.is_empty() {
         v.push(("Téléphone :", c.telephone.clone()));
     }
-    if !c.contact.is_empty() {
+    if c.telephone.is_empty() && !c.contact.is_empty() {
         v.push((if c.contact.contains('@') { "E-mail :" } else { "Contact :" }, c.contact.clone()));
     }
     v
@@ -240,9 +240,20 @@ fn coordonnees(c: &Contenu) -> Vec<(&'static str, String)> {
 fn client(c: &Contenu) -> Vec<String> {
     [c.client.as_str(), &c.client_email].into_iter().chain(c.client_adresse.lines()).filter(|x| !x.is_empty()).map(String::from).collect()
 }
-/// Une ligne du tableau : description, nom, prénom, montant.
-fn rangs(c: &Contenu) -> Vec<(&str, &str, &str, i64)> {
-    c.personnes.iter().flat_map(|p| p.lignes.iter().map(move |(t, m)| (t.as_str(), if p.famille.is_empty() { p.nom.as_str() } else { &p.famille }, p.prenom.as_str(), *m))).collect()
+/// Une ligne par personne, remises comprises, puis une ligne de licence si elle est facturée à part.
+/// Description, nom, prénom, montant.
+fn rangs(c: &Contenu) -> Vec<(String, String, String, i64)> {
+    let mut v = vec![];
+    for p in &c.personnes {
+        let (nom, prenom) = if p.famille.is_empty() { (p.nom.clone(), String::new()) } else { (p.famille.to_uppercase(), p.prenom.clone()) };
+        let (licence, cotisation): (Vec<_>, Vec<_>) = p.lignes.iter().partition(|l| l.0.starts_with("Licence"));
+        for (l, suite) in [(cotisation, ""), (licence.clone(), if licence.len() > 1 { " offerte" } else { "" })] {
+            if let Some(t) = l.first() {
+                v.push((format!("{}{suite}", t.0), nom.clone(), prenom.clone(), l.iter().map(|x| x.1).sum()));
+            }
+        }
+    }
+    v
 }
 /// La facture à l'écran. Le PDF suit la même présentation.
 fn papier(c: &Contenu, titre: &str, le: NaiveDate, total: i64, remarques: Markup, sommes: &[(&str, i64)]) -> Markup {
@@ -259,13 +270,13 @@ fn papier(c: &Contenu, titre: &str, le: NaiveDate, total: i64, remarques: Markup
             p.pour { b { (if c.origine.is_empty() { "Facture pour" } else { "Avoir pour" }) } @for l in client(c) { br; (l) } }
             table {
                 thead { tr { th { "Description" } th.gd { "Nom" } th.gd { "Prénom" } th.gd { "Qté" } th.gd { "Prix unitaire" } th { "Prix total" } } }
-                tbody { @for (t, nom, prenom, m) in rangs(c) { tr { td { (t) small.pt2 { (prenom) " " (nom) } } td.gd { (nom) } td.gd { (prenom) } td.gd { "1" } td.gd { (euros(m)) } td { (euros(m)) } } } }
+                tbody { @for (t, nom, prenom, m) in rangs(c) { tr { td { (t) small.pt2 { (nom) " " (prenom) } } td.gd { (nom) } td.gd { (prenom) } td.gd { "1" } td.gd { (euros_facture(m)) } td { (euros_facture(m)) } } } }
             }
             div.bas {
                 div { small { "Remarques :" } (remarques) @if let Some(i) = p.tampon { img src={"/image/" (i)} alt="Tampon"; } }
-                dl { @for (k, v) in sommes { dt { (k) } dd.num { (euros(*v)) } } }
+                dl { @for (k, v) in sommes { dt { (k) } dd.num { (euros_facture(*v)) } } }
             }
-            p.tot { span { "Total :" } span.num { (euros(total)) } }
+            p.tot { span { "Total :" } span.num { (euros_facture(total)) } }
             @if !c.mentions.is_empty() { p.mt { small { @for l in c.mentions.lines() { (l) br; } } } }
         }
     }
@@ -451,7 +462,7 @@ pub async fn avoir(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
 fn sommes(f: &Facture) -> Vec<(&'static str, i64)> {
     let mut v = vec![("Sous-total", f.total)];
     if matches!(f.statut(), Statut::Acquittee | Statut::ARegler) {
-        v.extend([("Réglé", f.paye), ("Restant dû", (f.total - f.paye).max(0))]);
+        v.push(("Restant dû", (f.total - f.paye).max(0)));
     }
     v
 }
@@ -496,10 +507,10 @@ fn vue_courriel(st: &Etat, f: &Facture, m: &Message, e: Option<&str>) -> Markup 
 }
 pub async fn courriel(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
     let f = une(&st, id).await?;
-    let a: String = sqlx::query_scalar("SELECT email FROM famille WHERE id = (SELECT famille_id FROM facture WHERE id = $1)").bind(id).fetch_one(&st.db).await?;
+    let (a, responsable): (String, String) = sqlx::query_as("SELECT email, responsable FROM famille WHERE id = (SELECT famille_id FROM facture WHERE id = $1)").bind(id).fetch_one(&st.db).await?;
     let k = &f.contenu;
     let doc = if f.avoir_de.is_some() { "l'avoir" } else { "la facture" };
-    let m = Message { envoi: crate::auth::jeton()[..32].into(), a, objet: format!("{}, {}", f.titre(), k.association), corps: format!("Bonjour {},\n\nVous trouverez ci-joint {doc} n° {} pour la saison {}.\n\nMerci,\n{}", k.client, f.numero(), k.saison, k.association) };
+    let m = Message { envoi: crate::auth::jeton()[..32].into(), a, objet: format!("{}, {}", f.titre(), k.association), corps: format!("Bonjour {},\n\nVous trouverez ci-joint {doc} n° {} pour la saison {}.\n\nMerci,\n{}", if responsable.is_empty() { &k.client } else { &responsable }, f.numero(), k.saison, k.association) };
     Ok(vue_courriel(&st, &f, &m, None).into_response())
 }
 pub async fn envoyer_courriel(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(mut m): Form<Message>) -> Resultat {
@@ -536,121 +547,113 @@ fn teinte(t: &str) -> [f32; 3] {
     let n = u32::from_str_radix(t.trim_start_matches('#'), 16).unwrap_or(0x1d1d1f);
     [16, 8, 0].map(|d| (n >> d & 255) as f32 / 255.0)
 }
-/// Toujours une seule page : le tableau se resserre quand la famille est nombreuse.
+/// Mêmes mesures que le modèle de tableur dont ces factures prennent la suite : A4, tout sur une page.
 fn dessiner(f: &Facture, l: &[(Paiement, i64)], [logo, tampon]: [Option<Image>; 2]) -> Vec<u8> {
     const NOIR: [f32; 3] = [0.0; 3];
     const GRIS: [f32; 3] = [0.4; 3];
     const RAYURE: [f32; 3] = [0.937; 3];
+    const H: f32 = 10.286; // hauteur d'une ligne
+    const T: f32 = 6.367; // corps du texte courant
+    const G: f32 = 101.34;
+    const D: f32 = 493.64;
     let c = &f.contenu;
     let p = &c.presentation;
     let (nom, bleu, accent) = (teinte(&p.nom), teinte(&p.titre), teinte(&p.accent));
-    let (g, r) = (GAUCHE + 4.0, DROITE - 4.0);
     let mut d = Document::default();
-    d.rectangle(0.0, 826.0, 595.0, 16.0, bleu);
-    let logo_bas = logo.map_or(842.0, |i| 814.0 - d.image(i, DROITE, 814.0, (150.0, 92.0)));
-    let mut y = 788.0;
-    d.texte_ajuste(g, y, &c.association, 18.0, false, nom, 330.0, false);
-    y -= 19.0;
-    for (k, v) in coordonnees(c).into_iter().take(8) {
-        d.texte_droite(g + 62.0, y, k, 8.5, true, NOIR);
-        d.texte_ajuste(g + 67.0, y, &v, 8.5, false, GRIS, 260.0, false);
-        y -= 12.5;
+    // Les hauteurs se comptent depuis le haut de la page.
+    let h = |y: f32| 842.0 - y;
+    d.rectangle(50.0, h(63.9), 495.3, 10.3, bleu);
+    d.chemin(&[(50.0, h(53.6)), (545.3, h(53.6)), (545.3, h(724.0)), (50.0, h(724.0)), (50.0, h(53.4))], 0.6, NOIR);
+    if let Some(i) = logo {
+        d.image(i, 540.0, h(66.0), (148.6, 81.4));
     }
-    y = (y - 20.0).min(logo_bas - 14.0);
-    d.texte(g, y, &format!("{} : {}", f.genre(), f.numero()), 27.0, true, bleu);
-    y -= 19.0;
-    d.texte(g, y, &format!("Créé{} le {}", if f.avoir_de.is_some() { "" } else { "e" }, date(f.le)), 11.0, true, accent);
+    d.texte_ajuste(G, h(87.66), &c.association, 12.735, false, nom, 285.0, false);
+    let mut y = 99.24;
+    for (k, v) in coordonnees(c).into_iter().take(8) {
+        d.texte_droite(147.4, h(y), k, T, true, NOIR);
+        d.texte_ajuste(150.81, h(y), &v, T, false, GRIS, 235.0, false);
+        y += H;
+    }
+    // Quatre lignes de coordonnées sur le modèle ; au-delà, la suite descend d'autant.
+    y = (y + 13.68).max(154.06);
+    d.texte(G, h(y), &format!("{} : {}", f.genre(), f.numero()), 21.01, true, bleu);
+    y += 13.98;
+    d.texte(G, h(y), &format!("Créé{} le {}", if f.avoir_de.is_some() { "" } else { "e" }, date(f.le)), 7.641, true, accent);
     if !c.origine.is_empty() {
-        for t in d.lignes(&format!("Annule la facture {}. Motif : {}", c.origine, c.motif), 9.0, 480.0) {
-            y -= 13.0;
-            d.texte(g, y, &t, 9.0, false, GRIS);
+        for t in d.lignes(&format!("Annule la facture {}. Motif : {}", c.origine, c.motif), T, 390.0) {
+            y += 8.6;
+            d.texte(G, h(y), &t, T, false, GRIS);
         }
     }
-    y -= 30.0;
-    d.texte(g, y, &format!("{} pour", f.genre()), 11.0, true, [0.263; 3]);
-    for t in client(c).iter().take(8) {
-        y -= 13.5;
-        d.texte_ajuste(g, y, t, 9.0, false, GRIS, 400.0, false);
+    y += 21.55;
+    d.texte(G, h(y), &format!("{} pour", f.genre()), 7.641, true, [0.263; 3]);
+    y += 10.54;
+    let client = client(c);
+    for (i, t) in client.iter().take(8).enumerate() {
+        d.texte_ajuste(G, h(y + i as f32 * H), t, T, false, GRIS, 300.0, false);
     }
-    y -= 36.0;
-    // Bas de page, mesuré avant le tableau.
-    let mut corps = 8.0;
-    let mut mentions: Vec<String> = c.mentions.lines().flat_map(|t| d.lignes(t, corps, r - g)).collect();
-    if mentions.len() > 12 {
-        corps = 6.5;
-        mentions = d.lignes(&c.mentions.lines().collect::<Vec<_>>().join(" "), corps, r - g);
-    }
-    let haut_mentions = 34.0 + mentions.len() as f32 * corps * 1.3;
+    y += client.len().clamp(4, 8) as f32 * H + 21.3;
+    // Bas du cadre, mesuré avant le tableau
+    let mentions = {
+        let v: Vec<String> = c.mentions.lines().flat_map(|t| d.lignes(t, T, D - G)).collect();
+        if v.len() > 14 { d.lignes(&c.mentions.lines().collect::<Vec<_>>().join(" "), T, D - G) } else { v }
+    };
+    let haut_mentions = 716.0 - mentions.len() as f32 * 7.8;
     const VUS: usize = 12;
-    let mut remarques: Vec<(String, bool)> = match f.statut() {
-        Statut::Acquittee => vec![("Acquittée".into(), true)],
-        Statut::Annulee => vec![("Facture annulée par un avoir".into(), true)],
+    let mut remarques: Vec<String> = match f.statut() {
+        Statut::Acquittee => vec!["Acquittée".into()],
+        Statut::Annulee => vec!["Facture annulée par un avoir".into()],
         _ => vec![],
     };
     if matches!(f.statut(), Statut::Acquittee | Statut::ARegler) {
         let n = if l.len() > VUS { VUS - 1 } else { l.len() };
-        remarques.extend(l[..n].iter().map(|(p, m)| (format!("{} : {}", libelle_paiement(p), euros(*m)), false)));
+        remarques.extend(l[..n].iter().map(|(p, m)| format!("{} : {}", libelle_paiement(p), euros_facture(*m))));
         if l.len() > n {
-            remarques.push((format!("Et {} autres règlements : {}", l.len() - n, euros(l[n..].iter().map(|x| x.1).sum())), false));
+            remarques.push(format!("Et {} autres règlements : {}", l.len() - n, euros_facture(l[n..].iter().map(|x| x.1).sum())));
         }
     }
-    let pied = (remarques.len() as f32 * 11.0 + 24.0).max(96.0);
-    // Tableau
-    let colonnes = [(312.0, "Nom", 74.0), (388.0, "Prénom", 72.0), (415.0, "Qté", 24.0), (482.0, "Prix unitaire", 66.0), (r, "Prix total", 56.0)];
-    d.texte(g, y, "Description", 10.0, true, bleu);
-    for (x, t, max) in colonnes {
-        d.texte_ajuste(x, y, t, 10.0, true, bleu, max, true);
+    let pied = (remarques.len() as f32 * 8.2 + 12.0).max(45.0);
+    // Tableau : cinq lignes au moins, resserrées seulement si une famille ne tient pas
+    let colonnes = [(295.78, "Nom"), (345.32, "Prénom"), (394.72, "Qté"), (444.17, "Prix unitaire"), (D, "Prix total")];
+    d.texte(G, h(y), "Description", 7.641, true, bleu);
+    for (x, t) in colonnes {
+        d.texte_droite(x, h(y), t, 7.641, true, bleu);
     }
-    y -= 7.0;
-    let place = y - haut_mentions - pied - 10.0;
-    let mut rangs: Vec<(String, &str, &str, i64)> = rangs(c).into_iter().map(|(t, a, b, m)| (t.to_string(), a, b, m)).collect();
-    if rangs.len() as f32 * 10.0 > place {
-        // Famille très nombreuse : une ligne par personne, réductions et licence comprises.
-        rangs = c.personnes.iter().map(|p| {
-            let t = p.lignes.first().map_or("Cotisation", |x| &x.0);
-            (format!("{t}, tout compris"), if p.famille.is_empty() { p.nom.as_str() } else { &p.famille }, p.prenom.as_str(), p.lignes.iter().map(|x| x.1).sum())
-        }).collect();
-    }
+    y += 2.54;
+    let rangs = rangs(c);
     let n = rangs.len().max(5);
-    let h = (place / n as f32).min(17.0);
-    let corps_rang = (h * 0.55).min(9.0);
+    let hl = ((haut_mentions - pied - 8.0 - y) / n as f32).min(H);
+    let corps = T * hl / H;
     for i in 0..n {
         if i % 2 == 0 {
-            d.rectangle(GAUCHE, y - h, DROITE - GAUCHE, h, RAYURE);
+            d.rectangle(99.53, h(y + hl), 396.2, hl, RAYURE);
         }
         if let Some((t, a, b, m)) = rangs.get(i) {
-            let base = y - h / 2.0 - corps_rang * 0.35;
-            d.texte_ajuste(g, base, t, corps_rang, false, NOIR, 180.0, false);
-            let m = euros(*m);
-            for ((x, _, max), t) in colonnes.into_iter().zip([a, b, "1", &m, &m]) {
-                d.texte_ajuste(x, base, t, corps_rang, false, if x == r { GRIS } else { NOIR }, max, true);
+            let base = h(y + hl * 0.778);
+            d.texte_ajuste(G, base, t, corps, false, NOIR, 150.0, false);
+            let m = euros_facture(*m);
+            for ((x, _), (t, max)) in colonnes.into_iter().zip([(a.as_str(), (295.78 - G - 6.0 - mesurer(t, corps, false).min(150.0)).max(40.0)), (b, 47.0), ("1", 40.0), (&m, 47.0), (&m, 47.0)]) {
+                d.texte_ajuste(x, base, t, corps, false, if x == D { GRIS } else { NOIR }, max, true);
             }
         }
-        y -= h;
+        y += hl;
     }
-    // Remarques à gauche, tampon au milieu, sommes à droite
-    y -= 15.0;
-    let haut = y;
-    d.texte(g, y, "Remarques :", 9.0, false, [0.6; 3]);
-    y -= 2.0;
-    for (t, fort) in &remarques {
-        y -= 11.5;
-        d.texte_ajuste(g, y, t, if *fort { 9.0 } else { 8.0 }, *fort, if *fort { accent } else { GRIS }, 205.0, false);
+    y += 8.0;
+    d.texte(G, h(y), "Remarques :", T, false, [0.6; 3]);
+    for (i, t) in remarques.iter().enumerate() {
+        d.texte_ajuste(G, h(y + 9.0 + i as f32 * 8.2), t, T, false, GRIS, 150.0, false);
     }
     if let Some(i) = tampon {
-        d.image(i, 385.0, haut + 6.0, (118.0, 48.0));
+        d.image(i, 356.0, h(y - 6.2), (102.0, 34.0));
     }
-    y = haut;
-    for (k, v) in sommes(f) {
-        d.texte_droite(482.0, y, k, 9.0, false, bleu);
-        d.texte_droite(r, y, &euros(v), 9.0, true, NOIR);
-        y -= 14.0;
+    for (i, (k, v)) in sommes(f).into_iter().enumerate() {
+        d.texte_droite(444.17, h(y + i as f32 * H), k, T, false, bleu);
+        d.texte_droite(D, h(y + i as f32 * H), &euros_facture(v), T, i == 0, NOIR);
     }
-    d.texte_droite(r, haut - 56.0, &format!("Total : {}", euros(f.total)), 18.0, true, accent);
-    let mut y = haut_mentions - corps;
-    for t in &mentions {
-        d.texte(g, y, t, corps, false, GRIS);
-        y -= corps * 1.3;
+    d.texte_droite(394.68, h(y + 26.13), "Total :", 12.735, true, accent);
+    d.texte_droite(D, h(y + 26.13), &euros_facture(f.total), 12.735, true, accent);
+    for (i, t) in mentions.iter().enumerate() {
+        d.texte(G, h(haut_mentions + i as f32 * 7.8), t, T, false, GRIS);
     }
     debug_assert_eq!(d.nombre_de_pages(), 1);
     d.finir(&f.titre())

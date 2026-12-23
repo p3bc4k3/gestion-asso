@@ -557,9 +557,9 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     let n = pret(o).await;
     let (lina, adam, tom) = (adhesion(&n.db, "Lina").await.to_string(), adhesion(&n.db, "Adam").await.to_string(), adhesion(&n.db, "Tom").await.to_string());
     let (pl, pt) = (personne(&n.db, "Lina").await.to_string(), personne(&n.db, "Tom").await.to_string());
-    assert!(n.get(&format!("/factures/nouvelle?personne={pl}")).await.corps.contains("495\u{a0}€"));
+    assert!(n.get(&format!("/factures/nouvelle?personne={pl}")).await.corps.contains("495,00\u{a0}€"));
     let vu = n.get(&format!("/factures/nouvelle?personne={pl}&choisi=1&ids={lina}")).await.corps;
-    assert!(vu.contains("255\u{a0}€") && !vu.contains("495\u{a0}€"), "une seule personne cochée");
+    assert!(vu.contains("255,00\u{a0}€") && !vu.contains("495,00\u{a0}€"), "une seule personne cochée");
     let famille = [("personne", pl.as_str()), ("ids", &lina), ("ids", &adam)];
     let toms = [("personne", pt.as_str()), ("ids", tom.as_str())];
     // Créations simultanées : numéros qui se suivent, jamais deux fois la même personne.
@@ -582,7 +582,7 @@ async fn factures_et_avoirs(_: PgPoolOptions, o: PgConnectOptions) {
     let t = [("base", "300"), ("reduit", "0"), ("fratrie", "0"), ("pass", "0"), ("plancher", "0"), ("appliquer", "1")];
     n.post("/reglages/tarifs", &t).await;
     let vu = n.get(&ft).await.corps;
-    assert!(vu.contains("215\u{a0}€") && vu.contains("Le montant dû a changé"));
+    assert!(vu.contains("215,00\u{a0}€") && vu.contains("Le montant dû a changé"));
     // Avoir : motif obligatoire, une seule fois, puis nouvelle facture possible.
     let url = format!("{ft}/avoir");
     assert_eq!(n.post(&url, &[("motif", " ")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
@@ -924,4 +924,32 @@ async fn modele_de_facture(_: PgPoolOptions, o: PgConnectOptions) {
         let r = n.get(&format!("{f}/pdf")).await;
         assert!(r.corps.contains("/Count 1\n") || r.corps.contains("/Count 1>>") || r.corps.contains("/Count 1 "), "{f}");
     }
+}
+
+#[sqlx::test]
+async fn fichier_de_configuration(_: PgPoolOptions, o: PgConnectOptions) {
+    let db = restreint(o).await;
+    let an: i32 = { let j = auj(); let (a, m): (i32, i32) = (j[..4].parse().unwrap(), j[5..7].parse().unwrap()); if m >= 7 { a } else { a - 1 } };
+    let t = |l: i32| serde_json::json!({"cotisation": 215, "reduit": -35, "fratrie": -15, "fratrie_cumulable": true, "pass_sport": -50, "minimum": 0, "licences": {"FFJDA": l}});
+    let k = serde_json::json!({"nom": "Club Essai", "adresse": "1 rue A\n99100 Ville", "identifiant": "123", "telephone": "01", "contact": "a@exemple.fr", "lieux": ["Un", "Deux", "Trois", "Quatre"],
+        "categories": [["Eveil", 0, 5], ["PréPoussins", 6, 7], ["Poussins", 8, 9], ["Benjamins", 10, 11], ["Minimes", 12, 13], ["Cadets", 14, 16], ["Juniors", 17, 19], ["Séniors", 20, 130]],
+        "tarifs": {an.to_string(): t(0), (an + 1).to_string(): t(46)},
+        "facture": {"couleur_nom": "#111111", "couleur_titre": "#222222", "couleur_accent": "#333333", "cotisation": "Cotisation Judo", "annee": auj()[..4].parse::<i32>().unwrap(), "dernier_numero": 14}}).to_string();
+    demo::remplir_avec(&db, Some(gestion_asso::configuration::lire(&k).unwrap())).await.unwrap();
+    // Licence comprise cette saison, à part la suivante. Les paiements fictifs suivent.
+    assert_eq!((du(&db, "Tom").await, reste(&db, "Tom").await, du(&db, "Karim").await), (21500, 0, 18000));
+    assert_eq!(nombre(&db, "SELECT (prix_licences->>'FFJDA')::bigint FROM saison ORDER BY annee DESC LIMIT 1").await, 4600);
+    assert_eq!(nombre(&db, "SELECT count(*) FROM lieu").await, 4);
+    // Relancer n'écrase pas un réglage changé à l'écran ; un fichier modifié s'applique ; un fichier faux est refusé en entier.
+    sqlx::query("UPDATE reglages SET nom = 'Changé'").execute(&db).await.unwrap();
+    let appliquer = async |k: &str| { let (c, e) = gestion_asso::configuration::lire(k).unwrap(); let mut tx = db.begin().await.unwrap(); let r = gestion_asso::configuration::appliquer(&mut tx, &c, &e).await; if r.is_ok() { tx.commit().await.unwrap(); } r };
+    assert!(!appliquer(&k).await.unwrap());
+    assert!(appliquer(&k.replace("#111111", "red")).await.is_err());
+    assert_eq!(nombre(&db, "SELECT count(*) FROM reglages WHERE nom = 'Changé'").await, 1);
+    assert!(appliquer(&k.replace("#111111", "#444444")).await.unwrap());
+    assert_eq!(nombre(&db, "SELECT count(*) FROM reglages WHERE nom = 'Club Essai'").await, 1);
+    // Sur la facture : une ligne par personne, remise comprise, sous l'aspect du fichier.
+    let n = Nav::new(&db).comme(sqlx::query_scalar("SELECT id FROM utilisateur").fetch_one(&db).await.unwrap()).await;
+    let vu = n.get(&format!("/factures/nouvelle?personne={}", personne(&db, "Karim").await)).await.corps;
+    assert!(vu.contains("BENALI Karim") && vu.contains("180,00\u{a0}€") && !vu.contains("Réduction") && !vu.contains("Licence") && vu.contains("-0015"));
 }

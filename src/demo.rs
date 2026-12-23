@@ -3,6 +3,7 @@ use chrono::{Days, NaiveDate};
 use sqlx::PgPool;
 
 use crate::auth::hacher;
+use crate::configuration::Configuration;
 use crate::metier::lignes_cotisation;
 use crate::pages::adherents::Contexte;
 use crate::pages::saisie::poser_lignes;
@@ -29,6 +30,10 @@ const ANCIENS: &[F] = &[
 ];
 
 pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
+    remplir_avec(db, None).await
+}
+/// Adhérents fictifs, avec les réglages d'une vraie association si un fichier est donné.
+pub async fn remplir_avec(db: &PgPool, config: Option<(Configuration, String)>) -> anyhow::Result<()> {
     let occupe: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reglages) OR EXISTS (SELECT 1 FROM utilisateur)").fetch_one(db).await?;
     anyhow::ensure!(!occupe, "cette base est déjà utilisée : la démonstration ne s'installe que dans une base vide");
     let mdp = hacher(MOT_DE_PASSE.into()).await?;
@@ -39,6 +44,9 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
     let passee: i64 = sqlx::query_scalar("INSERT INTO saison (libelle, annee, base) SELECT (annee-1) || '-' || annee, annee-1, base FROM saison WHERE id=$1 RETURNING id").bind(saison).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO utilisateur (nom, email, mot_de_passe, role, sante) VALUES ('Camille Démo',$1,$2,'admin',true)").bind(EMAIL).bind(mdp).execute(&mut *tx).await?;
     sqlx::query("UPDATE reglages SET adresse = $1, identifiant = $2, contact = $3").bind("1 rue du Dojo\n99100 Villefictive").bind("RNA W000000000 (exemple)").bind("contact@exemple.fr").execute(&mut *tx).await?;
+    if let Some((k, empreinte)) = &config {
+        crate::configuration::appliquer(&mut tx, k, empreinte).await?;
+    }
     tx.commit().await?;
 
     let c = Contexte::charger(db).await?;
@@ -65,10 +73,10 @@ pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
     for (j, d, f, k, l) in [(1, "17:30", "18:30", "Enfants", 1), (2, "18:00", "19:00", "Enfants", 0), (2, "19:00", "20:30", "Ados & Adultes", 0), (3, "14:00", "15:00", "Baby", 0), (3, "15:00", "16:00", "Enfants", 0), (4, "19:00", "20:30", "Ados & Adultes", 0), (5, "18:30", "19:30", "Enfants", 2), (6, "10:30", "11:15", "Baby", 0)] {
         sqlx::query("INSERT INTO creneau (jour, debut, fin, cours, lieu_id) VALUES ($1,$2::text::time,$3::text::time,$4,$5)").bind(j).bind(d).bind(f).bind(k).bind(c.lieux[l].0).execute(&mut *tx).await?;
     }
-    // Paiements : (prénom, mode, montant ou tout si 0, dépôt dans N mois)
-    for (rang, (prenom, mode, m, dans)) in [("Karim", "virement", 0, 0), ("Élodie", "especes", 0, 0), ("Inès", "cheque", 0, 0), ("Tom", "cheque", 8500, 0), ("Tom", "cheque", 8500, 1), ("Tom", "cheque", 8500, 2), ("Léa", "cheque", 10000, 1)].into_iter().enumerate() {
+    // Paiements : (prénom, mode, montant, ou tout si 0, ou un tiers si -3, dépôt dans N mois)
+    for (rang, (prenom, mode, m, dans)) in [("Karim", "virement", 0, 0), ("Élodie", "especes", 0, 0), ("Inès", "cheque", 0, 0), ("Tom", "cheque", -3, 0), ("Tom", "cheque", -3, 1), ("Tom", "cheque", -3, 2), ("Léa", "cheque", 10000, 1)].into_iter().enumerate() {
         let (adh, fam, du): (i64, i64, i64) = sqlx::query_as("SELECT a.id, p.famille_id, (SELECT sum(centimes)::bigint FROM adhesion_ligne WHERE adhesion_id = a.id) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = $1 AND a.saison_id = $2").bind(prenom).bind(saison).fetch_one(&mut *tx).await?;
-        let m = if m == 0 { du } else { m };
+        let m = match m { 0 => du, -3 => crate::metier::partager(du, 3)[dans as usize], m => m };
         let cheque = mode == "cheque";
         let r: i64 = sqlx::query_scalar("INSERT INTO reglement (famille_id, saison_id, mode, centimes, le, numero, mois, etat, auteur_id, envoi, rang) VALUES ($1,$2,$3,$4, current_date - (15 + 13 * $9), $5, CASE WHEN $6 THEN (date_trunc('month', current_date) + make_interval(months => $7))::date END, $8, (SELECT min(id) FROM utilisateur), 'demo', $9) RETURNING id")
             .bind(fam).bind(saison).bind(mode).bind(m).bind(if cheque { format!("00012{rang:02}") } else { String::new() }).bind(cheque).bind(dans).bind(if cheque { "recu" } else { "valide" }).bind(rang as i32).fetch_one(&mut *tx).await?;

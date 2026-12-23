@@ -107,6 +107,12 @@ pub fn euros(c: i64) -> String {
     }
 }
 
+/// Toujours avec les centimes, comme sur une facture : « 215,00 € ».
+pub fn euros_facture(c: i64) -> String {
+    let t = euros(c);
+    if c % 100 == 0 { t.replace('\u{a0}', ",00\u{a0}") } else { t }
+}
+
 /// « 12 », « 12,5 » ou « 12.50 » en centimes.
 pub fn centimes(s: &str) -> Option<i64> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().replace(',', ".");

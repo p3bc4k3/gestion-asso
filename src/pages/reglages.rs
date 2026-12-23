@@ -36,7 +36,7 @@ async fn suivante(c: &mut sqlx::PgConnection, annee: i32) -> sqlx::Result<Option
     sqlx::query_scalar("SELECT id FROM saison WHERE annee = $1").bind(annee).fetch_optional(c).await
 }
 /// Crée la saison suivante avec les tarifs de celle en cours, si elle n'a pas déjà été préparée.
-async fn creer_suivante(c: &mut sqlx::PgConnection, actuelle: i64, annee: i32) -> sqlx::Result<i64> {
+pub async fn creer_suivante(c: &mut sqlx::PgConnection, actuelle: i64, annee: i32) -> sqlx::Result<i64> {
     sqlx::query("INSERT INTO saison (libelle, annee, base, reduit, fratrie, pass, plancher, cumul_fratrie, prix_licences, cat_reduites, cat_offertes, grades_reduits)
         SELECT $1, $2, base, reduit, fratrie, pass, plancher, cumul_fratrie, prix_licences, cat_reduites, cat_offertes, grades_reduits FROM saison WHERE id = $3 ON CONFLICT (annee) DO NOTHING")
         .bind(format!("{annee}-{}", annee + 1)).bind(annee).bind(actuelle).execute(&mut *c).await?;

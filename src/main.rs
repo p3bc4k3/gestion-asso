@@ -1,5 +1,5 @@
 use anyhow::Context;
-use gestion_asso::{Etat, courrier, application, demo, ouvrir_base, pages::{installation, utilisateurs}};
+use gestion_asso::{Etat, configuration, courrier, application, demo, ouvrir_base, pages::{installation, utilisateurs}};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,8 +10,17 @@ async fn main() -> anyhow::Result<()> {
     let db = ouvrir_base(&url).await.context("connexion à la base impossible")?;
     match std::env::args().nth(1).as_deref() {
         Some("demo") => {
-            demo::remplir(&db).await?;
+            let avec = std::env::args().nth(2).as_deref() == Some("--config");
+            demo::remplir_avec(&db, if avec { Some(configuration::lire(&std::io::read_to_string(std::io::stdin())?)?) } else { None }).await?;
             println!("Données fictives prêtes. Compte : {} / {}", demo::EMAIL, demo::MOT_DE_PASSE);
+            return Ok(());
+        }
+        Some("configurer") => {
+            let (c, empreinte) = configuration::lire(&std::io::read_to_string(std::io::stdin())?)?;
+            let mut tx = db.begin().await?;
+            let neuf = configuration::appliquer(&mut tx, &c, &empreinte).await?;
+            tx.commit().await?;
+            println!("{}", if neuf { "Configuration appliquée." } else { "Configuration déjà appliquée, rien à faire." });
             return Ok(());
         }
         Some("acces") => {

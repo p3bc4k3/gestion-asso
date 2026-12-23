@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod configuration;
 pub mod courrier;
 pub mod demo;
 pub mod double;
@@ -6,6 +7,7 @@ pub mod droits;
 pub mod erreurs;
 pub mod graphiques;
 pub mod journal;
+mod largeurs;
 pub mod metier;
 pub mod pages;
 pub mod pdf;

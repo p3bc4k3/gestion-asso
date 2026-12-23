@@ -40,7 +40,15 @@ if ($LASTEXITCODE -ne 0) { Arreter "La construction a échoué. Copiez les derni
 docker compose up -d --wait base
 if ($LASTEXITCODE -ne 0) { Arreter "La base de données n'a pas démarré. Copiez les dernières lignes ci-dessus." }
 # Refusé sans effet si la base contient déjà quelque chose.
-cmd /c "docker compose run --rm app gestion-asso demo >nul 2>&1"
+$config = "prive\association.json"
+if (Test-Path $config) {
+    cmd /c "docker compose run --rm -T app gestion-asso demo --config < $config >nul 2>&1"
+    # Réglages de l'association : appliqués une fois, puis seulement si le fichier change.
+    cmd /c "docker compose run --rm -T app gestion-asso configurer < $config"
+    if ($LASTEXITCODE -ne 0) { Arreter "Le fichier $config n'a pas pu être appliqué. Copiez les dernières lignes ci-dessus." }
+} else {
+    cmd /c "docker compose run --rm app gestion-asso demo >nul 2>&1"
+}
 docker compose up -d
 if ($LASTEXITCODE -ne 0) { Arreter "Le démarrage a échoué. Si le port $port est déjà pris, changez PORT dans le fichier .env puis relancez." }
 
