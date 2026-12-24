@@ -92,6 +92,7 @@ fn message(code: &str) -> Option<&'static str> {
         "licences" => "Licences validées",
         "document" => "Document enregistré",
         "documents" => "Documents marqués reçus",
+        "doc_rattache" => "Document rattaché à la fiche",
         "doc_refuse" => "Document refusé et effacé",
         "doc_efface" => "Fichier effacé",
         "retire" => "Validation retirée",

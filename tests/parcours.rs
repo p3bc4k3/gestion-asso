@@ -993,7 +993,7 @@ async fn inscription_en_ligne(_: PgPoolOptions, o: PgConnectOptions) {
     let n = pret(o).await;
     let famille = Nav { cookie: String::new(), ..n.clone() };
     let base = |envoi: &'static str| vec![
-        ("envoi", envoi), ("responsable_prenom", "Marie"), ("responsable_nom", "Dupont"), ("tel1", "06 39 98 10 99"), ("email", "dupont@exemple.fr"), ("email2", "papa@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "non"), ("reglement", "1"),
+        ("envoi", envoi), ("responsable_prenom", "Marie"), ("responsable_nom", "Dupont"), ("tel1", "06 39 98 10 99"), ("email", "dupont@exemple.fr"), ("email2", "papa@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "non"), ("image_reseaux", "oui"), ("reglement", "1"),
     ];
     let m = |prenom: &'static str, nom: &'static str, ne: &'static str, sante: &'static str| vec![("prenom", prenom), ("nom", nom), ("naissance", ne), ("sexe", "F"), ("grade", "Blanche"), ("sante", sante), ("pass_code", "")];
     let e1: &'static str = Box::leak("a".repeat(64).into_boxed_str());
@@ -1009,7 +1009,7 @@ async fn inscription_en_ligne(_: PgPoolOptions, o: PgConnectOptions) {
     assert!(vu.contains("https://exemple.fr/ri.pdf") && !vu.contains("Estimation") && !vu.contains("Accueil"));
     assert_eq!(famille.post("/inscription/tarif", &m("Zoé", "Neuve", "2016-02-03", "")).await.code, StatusCode::NOT_FOUND, "tarif caché par défaut");
     // Erreurs : rien n'est gardé, la saisie revient.
-    for (champ, v, attendu) in [("tel1", "", "Il manque"), ("email", "pas-un-mail", "e-mail"), ("naissance", "2090-01-01", "naissance"), ("lieu", "999", "lieu"), ("grade", "Rose", "grade"), ("droit_image", "", "image"), ("envoi", "x", "Rechargez")] {
+    for (champ, v, attendu) in [("tel1", "", "Il manque"), ("email", "pas-un-mail", "e-mail"), ("naissance", "2090-01-01", "naissance"), ("lieu", "999", "lieu"), ("grade", "Rose", "grade"), ("droit_image", "", "image"), ("image_reseaux", "", "image"), ("envoi", "x", "Rechargez")] {
         let r = famille.post("/inscription", &avec(&[base(e1), m("Zoé", "Neuve", "2016-02-03", "")].concat(), champ, v)).await;
         assert!(r.code == StatusCode::UNPROCESSABLE_ENTITY && r.corps.contains(attendu) && r.corps.contains("Zoé"), "{champ} : {}", r.corps);
     }
@@ -1046,6 +1046,7 @@ async fn inscription_en_ligne(_: PgPoolOptions, o: PgConnectOptions) {
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM personne").await, personnes);
     assert_eq!(saisie.post(&format!("{url}/accepter"), &[("choix", "nouveau"), ("choix", "non"), ("famille", fam.as_str())]).await.vers, "/demandes?m=acceptee");
     // Même famille, remise fratrie, santé rangée à sa place, demande vidée.
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.prenom = 'Zoé' AND NOT a.droit_image AND a.image_reseaux").await, 1, "deux accords indépendants");
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM personne WHERE famille_id = (SELECT famille_id FROM personne WHERE prenom = 'Zoé')").await, 3);
     assert_eq!(du(&n.db, "Zoé").await, 21500 - 1500 + 4000);
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM sante s JOIN personne p ON p.id = s.personne_id WHERE p.prenom = 'Zoé' AND s.texte LIKE 'Asthme%'").await, 1);
@@ -1164,12 +1165,13 @@ async fn certificat_depose_avec_la_demande(_: PgPoolOptions, o: PgConnectOptions
     n.post("/reglages/inscription", &[("ouverte", "1"), ("reglement", ""), ("fin", "")]).await;
     let demander = async |lettre: &str| {
         let envoi = lettre.repeat(64);
-        let mut l = vec![("envoi", envoi.as_str()), ("responsable_prenom", "Ana"), ("responsable_nom", "Neuve"), ("tel1", "06 39 98 10 77"), ("email", "neuve@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "oui"), ("reglement", "1")];
+        let mut l = vec![("envoi", envoi.as_str()), ("responsable_prenom", "Ana"), ("responsable_nom", "Neuve"), ("tel1", "06 39 98 10 77"), ("email", "neuve@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "oui"), ("image_reseaux", "non"), ("reglement", "1")];
         for p in ["Zoé", "Max"] {
             l.extend([("prenom", p), ("nom", "Neuve"), ("naissance", "2016-02-03"), ("sexe", "F"), ("grade", "Blanche"), ("sante", ""), ("pass_code", "")]);
         }
         let r = famille.post("/inscription", &l).await;
         assert_eq!(r.code, StatusCode::OK, "{}", r.corps);
+        assert!(!r.corps.contains("data-quitter"), "après l'envoi, plus de « rien n'a été envoyé »");
         lien_de(&r.corps)
     };
     let lien = demander("a").await;
@@ -1194,4 +1196,75 @@ async fn certificat_depose_avec_la_demande(_: PgPoolOptions, o: PgConnectOptions
     n.post(&format!("/demandes/{d}/refuser"), &[]).await;
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM document").await, 1);
     assert_eq!(famille.get(&lien).await.code, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn certificat_par_la_page_publique(o1: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o.clone()).await;
+    let famille = Nav { cookie: String::new(), ..n.clone() };
+    let deposer = async |prenom: &str, nom: &str, ne: &str, site: &str, f: &[u8]| {
+        let mut c = vec![];
+        for (k, v) in [("prenom", prenom), ("nom", nom), ("naissance", ne), ("contact", "06 39 98 10 55"), ("site", site), ("nature", "Certificat")] {
+            c.extend_from_slice(format!("--LIM\r\ncontent-disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        c.extend_from_slice(b"--LIM\r\ncontent-disposition: form-data; name=\"fichier\"; filename=\"a\"\r\n\r\n");
+        c.extend_from_slice(f);
+        c.extend_from_slice(b"\r\n--LIM--\r\n");
+        let r = Request::post("/certificat").header("origin", "https://club.test").header("host", "club.test").header("content-type", "multipart/form-data; boundary=LIM").body(Body::from(c)).unwrap();
+        let r = famille.app.clone().oneshot(r).await.unwrap();
+        (r.status(), String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned())
+    };
+    let (id, prenom, nom, ne): (i64, String, String, String) = sqlx::query_as("SELECT p.id, p.prenom, p.nom, p.naissance::text FROM personne p JOIN adhesion a ON a.personne_id = p.id WHERE a.doc_type IS NULL ORDER BY a.id LIMIT 1").fetch_one(&n.db).await.unwrap();
+    assert!(famille.get("/certificat").await.corps.contains("Pour qui est ce document"));
+    // Refusés, ou ignorés quand c'est un robot.
+    assert_eq!(deposer("", &nom, &ne, "", PDF).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(deposer(&prenom, &nom, "2090-01-01", "", PDF).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let r = deposer(&prenom, &nom, &ne, "", b"rien").await;
+    assert!(r.0 == StatusCode::UNPROCESSABLE_ENTITY && r.1.contains(&format!("value=\"{prenom}\"")), "la saisie revient");
+    assert_eq!(deposer(&prenom, &nom, &ne, "spam", PDF).await.0, StatusCode::OK);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM document").await, 0);
+    // Reconnu malgré les majuscules ; inconnu : même réponse, mais rangé à part.
+    let connu = deposer(&prenom.to_uppercase(), &nom.to_lowercase(), &ne, "", PDF).await.1;
+    let inconnu = deposer("Inconnue", "Autre", &ne, "", PDF).await.1;
+    let sans = |t: &str, qui: &str| t.replace(qui, "X");
+    assert_eq!(sans(&connu, &format!("{} {}", prenom.to_uppercase(), nom.to_lowercase())), sans(&inconnu, "Inconnue Autre"));
+    assert_eq!(nombre(&n.db, "SELECT personne_id FROM document WHERE personne_id IS NOT NULL").await, id);
+    let doc = nombre(&n.db, "SELECT id FROM document WHERE declare IS NOT NULL").await;
+    let url = format!("/documents/{doc}/rattacher");
+    assert!(n.get("/validations/documents").await.corps.contains("Inconnue Autre"));
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    assert!(!saisie.get("/validations/documents").await.corps.contains("Inconnue Autre"));
+    assert!(n.get(&url).await.corps.contains("06 39 98 10 55"));
+    assert_eq!(n.post(&url, &[("personne", "")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    let q = id.to_string();
+    assert!(n.post(&url, &[("personne", &q)]).await.vers.ends_with("m=doc_rattache"));
+    assert_eq!(n.post(&url, &[("personne", &q)]).await.code, StatusCode::NOT_FOUND);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM document WHERE personne_id IS NOT NULL AND etat = 'attente'").await, 2);
+    // Non rattaché, puis effacé.
+    deposer("Inconnue", "Autre", &ne, "", PDF).await;
+    let doc = nombre(&n.db, "SELECT id FROM document WHERE declare IS NOT NULL").await;
+    assert_eq!(n.post(&format!("/documents/{doc}/supprimer"), &[]).await.vers, "/validations/documents?m=doc_efface");
+    // Cinq ans de conservation, réglables.
+    let proprio = o1.connect_with(o).await.unwrap();
+    sqlx::query("UPDATE document SET depose_le = now() - CASE WHEN id = (SELECT min(id) FROM document) THEN interval '61 months' ELSE interval '59 months' END").execute(&proprio).await.unwrap();
+    let etat = Etat { db: n.db.clone(), cookie_sur: true, double_auth: false, courrier: Default::default() };
+    assert_eq!(gestion_asso::pages::documents::purger(&etat).await.unwrap(), 1);
+    n.post("/reglages/inscription", &[("reglement", ""), ("fin", ""), ("conservation", "3")]).await;
+    assert_eq!(gestion_asso::pages::documents::purger(&etat).await.unwrap(), 1);
+    // Page fermée dans les réglages.
+    assert!(famille.get("/certificat").await.corps.contains("pas ouvert"));
+    assert_eq!(deposer(&prenom, &nom, &ne, "", PDF).await.0, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn reglement_lu_et_quitter(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let famille = Nav { cookie: String::new(), ..n.clone() };
+    assert_eq!(n.post("/reglages/inscription", &[("ouverte", "1"), ("reglement", ""), ("fin", ""), ("site", "javascript:alert(1)")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    n.post("/reglages/inscription", &[("ouverte", "1"), ("depot", "1"), ("reglement", ""), ("fin", ""), ("site", "https://club.exemple.fr"), ("reglement_texte", "Article 1\n<b>Respect</b>")]).await;
+    let vu = famille.get("/inscription").await.corps;
+    assert!(vu.contains("Article 1") && vu.contains("&lt;b&gt;Respect") && vu.contains("/inscription/quitter") && vu.contains("/certificat") && vu.contains("Réseaux sociaux"));
+    assert!(famille.get("/inscription/quitter").await.corps.contains("Rien n'a été envoyé"));
+    let fin = famille.get("/inscription/quitter?fini=1").await.corps;
+    assert!(fin.contains("terminé") && fin.contains("https://club.exemple.fr"));
 }

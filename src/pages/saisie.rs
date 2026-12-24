@@ -43,6 +43,7 @@ pub struct Saisie {
     pub personne: String,
     pub reglement: Option<String>,
     pub droit_image: Option<String>,
+    pub image_reseaux: Option<String>,
 }
 impl From<&Adherent> for Saisie {
     fn from(a: &Adherent) -> Self {
@@ -71,6 +72,7 @@ impl From<&Adherent> for Saisie {
             personne: a.id.to_string(),
             reglement: oui(a.reglement),
             droit_image: oui(a.droit_image),
+            image_reseaux: oui(a.image_reseaux),
         }
     }
 }
@@ -146,7 +148,7 @@ fn champs(s: &Saisie, c: &Contexte, inscription: bool) -> Markup {
         h2 { "Licence" }
         div.g { (choix("federation", "Licence", &s.federation, &licences)) (coche("licence_offerte", "Licence offerte", s.licence_offerte.is_some(), false)) }
         h2 { (if inscription { "À confirmer pour " } else { "Inscription " }) (c.saison) }
-        div.g { (coche("reglement", "Règlement intérieur accepté", s.reglement.is_some(), inscription)) (coche("droit_image", "Droit à l'image autorisé", s.droit_image.is_some(), false)) (champ("pass_code", "Code Pass'Sport", &s.pass_code, "text", false)) }
+        div.g { (coche("reglement", "Règlement intérieur accepté", s.reglement.is_some(), inscription)) (coche("droit_image", "Image : usage standard autorisé", s.droit_image.is_some(), false)) (coche("image_reseaux", "Image : réseaux sociaux autorisés", s.image_reseaux.is_some(), false)) (champ("pass_code", "Code Pass'Sport", &s.pass_code, "text", false)) }
         @if inscription {
             input type="hidden" name="personne" value=(s.personne);
             div hx-post="/adherents/calcul" hx-trigger="load, change from:#fm" hx-include="#fm" hx-target="this" {}
@@ -225,9 +227,9 @@ async fn inscrire(c: &mut PgConnection, cx: &Contexte, famille: i64, personne: i
     let autres: i64 = sqlx::query_scalar("SELECT count(*) FROM adhesion a JOIN personne p ON p.id = a.personne_id WHERE p.famille_id = $1 AND a.saison_id = $2 AND p.id <> $3")
         .bind(famille).bind(cx.saison_id).bind(personne).fetch_one(&mut *c).await?;
     let fratrie = autres > 0;
-    let id: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, pass_code, federation, licence_offerte) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id")
+    let id: i64 = sqlx::query_scalar("INSERT INTO adhesion (personne_id, saison_id, lieu_id, fratrie, reglement, droit_image, pass_code, federation, licence_offerte, image_reseaux) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id")
         .bind(personne).bind(cx.saison_id).bind(v.lieu).bind(fratrie).bind(v.s.reglement.is_some()).bind(v.s.droit_image.is_some()).bind(&v.s.pass_code)
-        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some())
+        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some()).bind(v.s.image_reseaux.is_some())
         .fetch_one(&mut *c).await?;
     let du = poser_lignes(c, id, "cotisation", &lignes_cotisation(&cx.tarif, &cx.situation(v.naissance, &v.s.grade, fratrie, !v.s.pass_code.is_empty()))).await?
         + poser_lignes(c, id, "licence", &cx.lignes_licence(v.naissance, &v.s.federation, v.s.licence_offerte.is_some())).await?;
@@ -256,7 +258,7 @@ pub async fn nouveau(State(st): State<Etat>, Query(d): Query<Dans>) -> Resultat 
     let mut s = Saisie::default();
     if let Some(f) = d.famille {
         let a: Adherent = sqlx::query_as(&format!("{ADHERENT} WHERE p.famille_id = $2 ORDER BY p.id LIMIT 1")).bind(c.saison_id).bind(f).fetch_optional(&st.db).await?.ok_or(Erreur::Introuvable)?;
-        s = Saisie { version: String::new(), prenom: String::new(), naissance: String::new(), sexe: String::new(), grade: String::new(), tel: String::new(), pass_code: String::new(), reglement: None, droit_image: None, ..Saisie::from(&a) };
+        s = Saisie { version: String::new(), prenom: String::new(), naissance: String::new(), sexe: String::new(), grade: String::new(), tel: String::new(), pass_code: String::new(), reglement: None, droit_image: None, image_reseaux: None, ..Saisie::from(&a) };
     }
     s.personne.clear();
     s.licence_offerte = None;
@@ -385,7 +387,7 @@ fn differences(avant: &Saisie, apres: &Saisie) -> Value {
         ("code_postal", avant.code_postal.clone(), apres.code_postal.clone()), ("ville", avant.ville.clone(), apres.ville.clone()),
         ("pass_code", avant.pass_code.clone(), apres.pass_code.clone()),
         ("licence", avant.federation.clone(), apres.federation.clone()), ("licence_offerte", oui(&avant.licence_offerte), oui(&apres.licence_offerte)),
-        ("reglement", oui(&avant.reglement), oui(&apres.reglement)), ("droit_image", oui(&avant.droit_image), oui(&apres.droit_image)),
+        ("reglement", oui(&avant.reglement), oui(&apres.reglement)), ("droit_image", oui(&avant.droit_image), oui(&apres.droit_image)), ("image_reseaux", oui(&avant.image_reseaux), oui(&apres.image_reseaux)),
     ] {
         if x != y {
             m.insert(k.into(), json!([x, y]));
@@ -399,9 +401,9 @@ async fn modifier_dans(st: &Etat, c: &Contexte, auteur: i64, id: i64, v: &Valide
     let Some(adh) = a.adhesion_id else { return refus("Cette personne n'est pas inscrite cette saison.") };
     let mut d = differences(&Saisie::from(&a), &v.s);
     maj_personne(&mut tx, &a, v).await?;
-    sqlx::query("UPDATE adhesion SET lieu_id=$1, reglement=$2, droit_image=$3, pass_code=$4, federation=$6, licence_offerte=$7 WHERE id=$5")
+    sqlx::query("UPDATE adhesion SET lieu_id=$1, reglement=$2, droit_image=$3, pass_code=$4, federation=$6, licence_offerte=$7, image_reseaux=$8 WHERE id=$5")
         .bind(v.lieu).bind(v.s.reglement.is_some()).bind(v.s.droit_image.is_some()).bind(&v.s.pass_code).bind(adh)
-        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some()).execute(&mut *tx).await?;
+        .bind(&v.s.federation).bind(v.s.licence_offerte.is_some()).bind(v.s.image_reseaux.is_some()).execute(&mut *tx).await?;
     // La cotisation est figée, sauf si un critère de tarif de cette personne change.
     let f = a.fratrie == Some(true);
     let avant = c.situation(a.naissance, &a.grade, f, a.pass());
@@ -428,6 +430,7 @@ impl Saisie {
     fn pour_reinscrire(mut self) -> Self {
         self.reglement = None;
         self.droit_image = None;
+        self.image_reseaux = None;
         self.pass_code.clear();
         self.licence_offerte = None;
         self

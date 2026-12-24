@@ -3,16 +3,18 @@ use axum::extract::{Extension, Multipart, Path, State};
 use axum::http::{HeaderMap, header};
 use axum::response::IntoResponse;
 use axum_extra::extract::Form;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use maud::{Markup, html};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
+use sqlx::types::Json;
 
-use super::adherents::{Adherent, Contexte, un};
+use super::adherents::{ADHERENT, Adherent, Contexte, auj, un};
 use crate::auth::{empreinte, jeton, noter_essai};
 use crate::droits::{Action, Utilisateur};
 use crate::erreurs::{Erreur, Resultat};
+use crate::metier::{age, normaliser};
 use crate::vues::{a_corriger, aller, feuille, ic, page_simple};
 use crate::{Etat, journal};
 
@@ -75,10 +77,10 @@ struct Envoi {
 /// La personne visée est connue même quand le fichier est refusé : l'erreur s'affiche au bon endroit.
 async fn lire(m: Multipart) -> (i64, Result<Envoi, String>) {
     let mut qui = -1;
-    let r = lire_dans(m, &mut qui).await;
+    let r = lire_dans(m, &mut qui, &mut Declare::default()).await;
     (qui, r)
 }
-async fn lire_dans(mut m: Multipart, qui: &mut i64) -> Result<Envoi, String> {
+async fn lire_dans(mut m: Multipart, qui: &mut i64, d: &mut Declare) -> Result<Envoi, String> {
     let (mut nature, mut contenu) = (String::new(), vec![]);
     let lourd = |_| "Ce fichier est trop lourd : 8 Mo au plus. Essayez plutôt une photo.".to_string();
     while let Some(c) = m.next_field().await.map_err(lourd)? {
@@ -86,6 +88,11 @@ async fn lire_dans(mut m: Multipart, qui: &mut i64) -> Result<Envoi, String> {
             Some("qui") => *qui = c.text().await.map_err(lourd)?.parse().unwrap_or(-1),
             Some("nature") => nature = c.text().await.map_err(lourd)?,
             Some("fichier") => contenu = c.bytes().await.map_err(lourd)?.to_vec(),
+            Some(k @ ("prenom" | "nom" | "naissance" | "contact" | "site")) => {
+                let k = k.to_string();
+                let v: String = c.text().await.map_err(lourd)?.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(120).collect();
+                *match k.as_str() { "prenom" => &mut d.prenom, "nom" => &mut d.nom, "naissance" => &mut d.naissance, "contact" => &mut d.contact, _ => &mut d.piege } = v;
+            }
             _ => {}
         }
     }
@@ -129,7 +136,7 @@ pub async fn creer_lien(c: &mut PgConnection, cible: Cible) -> sqlx::Result<Stri
 struct Personne {
     /// Personne, ou place dans la demande.
     qui: i64,
-    prenom: String,
+    nom: String,
     recu: bool,
     attente: i64,
 }
@@ -139,23 +146,24 @@ async fn cible(c: &mut PgConnection, j: &str) -> sqlx::Result<Option<Cible>> {
 }
 async fn personnes(c: &mut PgConnection, cible: Cible) -> sqlx::Result<Vec<Personne>> {
     let l: Vec<(i64, String, bool, i64)> = match cible {
-        Cible::Famille(f) => sqlx::query_as("SELECT p.id, p.prenom, a.doc_type IS NOT NULL, (SELECT count(*) FROM document d WHERE d.personne_id = p.id AND d.saison_id = a.saison_id AND d.etat = 'attente') FROM personne p JOIN adhesion a ON a.personne_id = p.id AND a.saison_id = (SELECT saison_id FROM reglages) WHERE p.famille_id = $1 ORDER BY p.naissance").bind(f).fetch_all(c).await?,
-        Cible::Demande(d) => sqlx::query_as("SELECT m.rang - 1, m.v->>'prenom', false, (SELECT count(*) FROM document x WHERE x.demande_id = d.id AND x.rang = m.rang - 1) FROM demande d, jsonb_array_elements(d.contenu->'membres') WITH ORDINALITY m(v, rang) WHERE d.id = $1 AND d.etat = 'attente' ORDER BY m.rang").bind(d).fetch_all(c).await?,
+        Cible::Famille(f) => sqlx::query_as("SELECT p.id, p.prenom || ' ' || p.nom, a.doc_type IS NOT NULL, (SELECT count(*) FROM document d WHERE d.personne_id = p.id AND d.saison_id = a.saison_id AND d.etat = 'attente') FROM personne p JOIN adhesion a ON a.personne_id = p.id AND a.saison_id = (SELECT saison_id FROM reglages) WHERE p.famille_id = $1 ORDER BY p.naissance").bind(f).fetch_all(c).await?,
+        Cible::Demande(d) => sqlx::query_as("SELECT m.rang - 1, (m.v->>'prenom') || ' ' || (m.v->>'nom'), false, (SELECT count(*) FROM document x WHERE x.demande_id = d.id AND x.rang = m.rang - 1) FROM demande d, jsonb_array_elements(d.contenu->'membres') WITH ORDINALITY m(v, rang) WHERE d.id = $1 AND d.etat = 'attente' ORDER BY m.rang").bind(d).fetch_all(c).await?,
     };
-    Ok(l.into_iter().map(|(qui, prenom, recu, attente)| Personne { qui, prenom, recu, attente }).collect())
+    Ok(l.into_iter().map(|(qui, nom, recu, attente)| Personne { qui, nom, recu, attente }).collect())
 }
 fn vue_depot(j: &str, l: &[Personne], fait: Option<&str>, e: Option<(i64, &str)>) -> Markup {
     let formulaire = |p: &Personne| html! {
         form hx-post={"/depot/" (j)} hx-encoding="multipart/form-data" hx-target="#depots" hx-swap="outerHTML" hx-disabled-elt="find button.p" {
             input type="hidden" name="qui" value=(p.qui);
             (champs("Certificat"))
-            button.p { "Déposer pour " (p.prenom) }
+            button.p { "Déposer pour " (p.nom) }
         }
     };
     html! { div #depots {
         @if let Some(p) = fait { p.msg.ok role="status" { "Document déposé pour " (p) ". Le bureau va le vérifier." } }
         @for p in l {
-            h2 { (p.prenom) }
+            section.qui {
+            h2 { small { "Certificat ou attestation de" } (p.nom) }
             @if let Some((_, e)) = e.filter(|e| e.0 == p.qui) { p.msg.ko role="alert" { (e) } }
             @if p.recu { div.g { div.r { div { "Document reçu et vérifié" } span.ok { (ic("ok")) } } } }
             @else if p.attente > 0 {
@@ -163,9 +171,17 @@ fn vue_depot(j: &str, l: &[Personne], fait: Option<&str>, e: Option<(i64, &str)>
                 @if p.attente < FICHIERS_MAX { details.plus open[e.is_some_and(|e| e.0 == p.qui)] { summary { "Ajouter une page ou un autre document" } (formulaire(p)) } }
             }
             @else { (formulaire(p)) }
+            }
         }
         @if l.is_empty() { p.msg { "Il n'y a pas de document à fournir pour le moment." } }
+        a.t.esp href="/inscription/quitter?fini=1" { "Terminer" }
     } }
+}
+fn mentions(ans: i32) -> Markup {
+    html! {
+        p.foot { "Pour une attestation de santé, déposez seulement l'attestation signée, pas les réponses au questionnaire." }
+        p.foot { "Le document est lu uniquement par les personnes du bureau autorisées à voir les informations de santé. Il est effacé après " (ans) " an" @if ans > 1 { "s" } ". Vous pouvez demander à le faire supprimer avant." }
+    }
 }
 fn perime() -> axum::response::Response {
     (axum::http::StatusCode::NOT_FOUND, page_simple("Lien expiré", html! { p.sub { "Ce lien de dépôt n'est plus valable. Demandez-en un nouveau à l'association." } })).into_response()
@@ -178,10 +194,9 @@ pub async fn page(State(st): State<Etat>, Path(j): Path<String>) -> Resultat {
     Ok(page_simple("Certificat ou attestation", html! {
         p.sub { (nom) }
         @if !st.cookie_sur { p.msg.ko { "Ceci est un essai. Ne déposez pas de vrai document." } }
-        p { "Prenez le document en photo, bien à plat et entier, ou choisissez un PDF." }
+        p { "Un document par personne. Prenez-le en photo, bien à plat et entier, ou choisissez un PDF." }
         (vue_depot(&j, &l, None, None))
-        p.foot { "Pour une attestation de santé, déposez seulement l'attestation signée, pas les réponses au questionnaire." }
-        p.foot { "Le document est lu uniquement par les personnes du bureau autorisées à voir les informations de santé. Il est gardé dans le dossier d'inscription. Vous pouvez demander à le faire supprimer." }
+        (mentions(super::inscriptions::options(&st).await?.conservation))
     }).into_response())
 }
 pub async fn deposer(State(st): State<Etat>, Path(j): Path<String>, m: Result<Multipart, axum::extract::multipart::MultipartRejection>) -> Resultat {
@@ -220,7 +235,7 @@ pub async fn deposer(State(st): State<Etat>, Path(j): Path<String>, m: Result<Mu
     if let Some(p) = personne {
         journal::ecrire(&mut tx, None, "document_depose", "documents", Some(p), json!({"texte": "par la famille"})).await?;
     }
-    let prenom = p.prenom.clone();
+    let prenom = p.nom.clone();
     let l = personnes(&mut tx, k).await?;
     tx.commit().await?;
     Ok(vue_depot(&j, &l, Some(&prenom), None).into_response())
@@ -292,7 +307,7 @@ pub async fn accepter(State(st): State<Etat>, Extension(u): Extension<Utilisateu
 }
 async fn recu(c: &mut PgConnection, auteur: i64, personne: i64, adhesion: i64, nature: &str, saison: &str) -> sqlx::Result<()> {
     let avant: Option<String> = sqlx::query_scalar("SELECT doc_type FROM adhesion WHERE id = $1 FOR UPDATE").bind(adhesion).fetch_one(&mut *c).await?;
-    sqlx::query("UPDATE adhesion SET doc_type = $1, doc_le = $2 WHERE id = $3").bind(nature).bind(super::adherents::auj()).bind(adhesion).execute(&mut *c).await?;
+    sqlx::query("UPDATE adhesion SET doc_type = $1, doc_le = $2 WHERE id = $3").bind(nature).bind(auj()).bind(adhesion).execute(&mut *c).await?;
     journal::ecrire(c, Some(auteur), "validation", "documents", Some(personne), json!({"avant": avant, "apres": nature, "saison": saison})).await
 }
 pub async fn refuser(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(q): Form<Decision>) -> Resultat {
@@ -307,10 +322,11 @@ pub async fn refuser(State(st): State<Etat>, Extension(u): Extension<Utilisateur
 }
 pub async fn supprimer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>) -> Resultat {
     let mut tx = st.db.begin().await?;
-    let p: Option<i64> = sqlx::query_scalar("DELETE FROM document WHERE id = $1 AND personne_id IS NOT NULL RETURNING personne_id").bind(id).fetch_optional(&mut *tx).await?;
+    let p: Option<Option<i64>> = sqlx::query_scalar("DELETE FROM document WHERE id = $1 AND demande_id IS NULL RETURNING personne_id").bind(id).fetch_optional(&mut *tx).await?;
     let p = p.ok_or(Erreur::Introuvable)?;
-    journal::ecrire(&mut tx, Some(u.id), "suppression", "documents", Some(p), json!({"fichier": id})).await?;
+    journal::ecrire(&mut tx, Some(u.id), "suppression", "documents", p, json!({"fichier": id})).await?;
     tx.commit().await?;
+    let Some(p) = p else { return Ok(aller("/validations/documents?m=doc_efface")) };
     Ok(aller(&format!("/adherents/{p}?onglet=dossier&m=doc_efface")))
 }
 fn vue_ajout(a: &Adherent, e: Option<&str>) -> Markup {
@@ -382,6 +398,177 @@ pub async fn voir(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
         (d.vue())
         button.t.ko.esp type="button" hx-post={"/documents/" (d.id) "/supprimer"} hx-target="#dlg" hx-confirm="Effacer définitivement ce fichier ? La validation du dossier ne change pas." { "Effacer le fichier" }
     }).into_response())
+}
+
+// ---- Page publique : déposer sans lien personnel ----
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Declare {
+    pub prenom: String,
+    pub nom: String,
+    pub naissance: String,
+    pub contact: String,
+    /// Champ caché : seul un robot le remplit.
+    #[serde(skip)]
+    piege: String,
+}
+impl Declare {
+    fn qui(&self) -> String {
+        format!("{} {}", self.prenom, self.nom)
+    }
+}
+/// Fichiers non rattachés gardés au plus : une page publique ne doit pas pouvoir remplir le disque.
+const NON_RATTACHES_MAX: i64 = 200;
+fn vue_certificat(d: &Declare, fait: Option<&str>, e: Option<&str>) -> Markup {
+    let q = |nom: &str, titre: &str, v: &str, genre: &str| html! { label.f { span { (titre) } input name=(nom) type=(genre) value=(v) required maxlength="200" autocomplete="off"; } };
+    html! { div #depots {
+        @if let Some(p) = fait {
+            p.msg.ok role="status" { b { "Document déposé pour " (p) "." } " Le bureau va le vérifier." }
+            a.p.esp.bt href="/certificat" { "Déposer pour une autre personne" }
+        } @else {
+            @if let Some(e) = e { p.msg.ko role="alert" { (e) } }
+            form hx-post="/certificat" hx-encoding="multipart/form-data" hx-target="#depots" hx-swap="outerHTML show:window:top" hx-disabled-elt="find button.p" {
+                h2 { "Pour qui est ce document ? (le pratiquant)" }
+                div.g { (q("prenom", "Prénom", &d.prenom, "text")) (q("nom", "Nom", &d.nom, "text")) (q("naissance", "Naissance", &d.naissance, "date")) }
+                h2 { "Pour vous joindre" }
+                div.g { (q("contact", "Tél. ou e-mail", &d.contact, "text")) }
+                div.cache aria-hidden="true" { input name="site" tabindex="-1" autocomplete="off"; }
+                h2 { "Le document" }
+                (champs("Certificat"))
+                button.p.esp { "Déposer" }
+            }
+        }
+        a.t.esp href="/inscription/quitter?fini=1" { (if fait.is_some() { "Terminer" } else { "Quitter" }) }
+    } }
+}
+pub async fn page_certificat(State(st): State<Etat>) -> Resultat {
+    let nom: Option<String> = sqlx::query_scalar("SELECT nom FROM reglages").fetch_optional(&st.db).await?;
+    let nom = nom.ok_or(Erreur::Introuvable)?;
+    let o = super::inscriptions::options(&st).await?;
+    Ok(page_simple("Déposer un certificat", html! {
+        p.sub { (nom) }
+        @if !st.cookie_sur { p.msg.ko { "Ceci est un essai. Ne déposez pas de vrai document." } }
+        @if o.depot {
+            p { "Certificat médical ou attestation de santé, en photo ou en PDF. Un document par personne." }
+            (vue_certificat(&Declare::default(), None, None))
+            (mentions(o.conservation))
+        } @else { p.msg { "Le dépôt en ligne n'est pas ouvert. Contactez l'association." } }
+    }).into_response())
+}
+pub async fn deposer_certificat(State(st): State<Etat>, m: Result<Multipart, axum::extract::multipart::MultipartRejection>) -> Resultat {
+    if !super::inscriptions::options(&st).await?.depot {
+        return Err(Erreur::Introuvable);
+    }
+    let Ok(m) = m else { return Err(Erreur::Introuvable) };
+    // Avant de lire le fichier : la page est ouverte à tous.
+    let libre: i64 = sqlx::query_scalar("SELECT count(*) FROM document WHERE declare IS NOT NULL").fetch_one(&st.db).await?;
+    if libre >= NON_RATTACHES_MAX || !noter_essai(&st.db, "certificat", 60).await? {
+        return Ok(a_corriger(vue_certificat(&Declare::default(), None, Some("Trop d'envois pour le moment. Réessayez dans 15 minutes, ou contactez l'association."))));
+    }
+    let mut d = Declare::default();
+    let envoi = lire_dans(m, &mut -1, &mut d).await;
+    let refuser = |e: &str| Ok(a_corriger(vue_certificat(&d, None, Some(e))));
+    if d.prenom.is_empty() || d.nom.is_empty() || d.contact.is_empty() {
+        return refuser("Indiquez le prénom et le nom du pratiquant, et comment vous joindre.");
+    }
+    let Some(ne) = d.naissance.parse::<NaiveDate>().ok().filter(|n| *n <= auj() && age(auj(), *n) <= 120) else { return refuser("La date de naissance n'est pas valable.") };
+    let x = match envoi {
+        Ok(x) => x,
+        Err(e) => return refuser(&e),
+    };
+    let qui = d.qui();
+    if !d.piege.is_empty() {
+        return Ok(vue_certificat(&d, Some(&qui), None).into_response());
+    }
+    if !noter_essai(&st.db, &format!("certificat:{}:{ne}", normaliser(&qui)), 8).await? {
+        return refuser("Trop de documents pour cette personne. Réessayez dans 15 minutes.");
+    }
+    let c = Contexte::charger(&st.db).await?;
+    // Même réponse, que la personne soit connue ou non : la page ne renseigne pas un curieux.
+    let mut l: Vec<Adherent> = sqlx::query_as(&format!("{ADHERENT} WHERE p.naissance = $2 AND a.id IS NOT NULL AND a.doc_type IS NULL AND (SELECT count(*) FROM document d WHERE d.personne_id = p.id AND d.etat = 'attente') < $3")).bind(c.saison_id).bind(ne).bind(FICHIERS_MAX).fetch_all(&st.db).await?;
+    l.retain(|a| normaliser(&format!("{} {}", a.prenom, a.nom)) == normaliser(&qui));
+    let trouve = if let [a] = &l[..] { Some(a.id) } else { None };
+    let mut tx = st.db.begin().await?;
+    sqlx::query("INSERT INTO document (saison_id, personne_id, declare, nature, mime, contenu) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(c.saison_id).bind(trouve).bind(trouve.is_none().then_some(Json(&d))).bind(&x.nature).bind(x.mime).bind(&x.contenu).execute(&mut *tx).await?;
+    if let Some(p) = trouve {
+        journal::ecrire(&mut tx, None, "document_depose", "documents", Some(p), json!({"texte": format!("par la page publique, contact : {}", d.contact)})).await?;
+    }
+    tx.commit().await?;
+    Ok(vue_certificat(&d, Some(&qui), None).into_response())
+}
+pub async fn a_rattacher(st: &Etat) -> sqlx::Result<Vec<(i64, Declare)>> {
+    let l: Vec<(i64, Json<Declare>)> = sqlx::query_as("SELECT id, declare FROM document WHERE declare IS NOT NULL ORDER BY id").fetch_all(&st.db).await?;
+    Ok(l.into_iter().map(|(i, d)| (i, d.0)).collect())
+}
+/// Section de la page « Certificats ».
+pub fn vue_a_rattacher(l: &[(i64, Declare)]) -> Markup {
+    html! { @if !l.is_empty() {
+        h2 { "Déposés, à rattacher à une fiche" }
+        div.g { @for (i, d) in l { button.r hx-get={"/documents/" (i) "/rattacher"} hx-target="#dlg" { div { strong { (d.qui()) } small { "Personne non reconnue automatiquement" } } (ic("suite")) } } }
+    } }
+}
+async fn vue_rattacher(st: &Etat, id: i64, e: Option<&str>) -> Resultat<Markup> {
+    let c = Contexte::charger(&st.db).await?;
+    let doc: Document = sqlx::query_as(&format!("{DOCUMENT} WHERE d.id = $1 AND d.declare IS NOT NULL")).bind(id).fetch_optional(&st.db).await?.ok_or(Erreur::Introuvable)?;
+    let d = a_rattacher(st).await?.into_iter().find(|x| x.0 == id).ok_or(Erreur::Introuvable)?.1;
+    let ne = d.naissance.parse::<NaiveDate>().ok();
+    let mut l = super::adherents::inscrits(&st.db, &c).await?;
+    // Les plus ressemblants d'abord : même date de naissance, puis même nom ou prénom.
+    let score = |a: &Adherent| (Some(a.naissance) == ne) as i32 * 2 + (normaliser(&a.nom) == normaliser(&d.nom)) as i32 * 2 + (normaliser(&a.prenom) == normaliser(&d.prenom)) as i32;
+    l.sort_by_key(|a| (-score(a), a.cle()));
+    let proche = l.first().is_some_and(|a| score(a) >= 3);
+    Ok(feuille("Document à rattacher", Some(&format!("/documents/{id}/rattacher")), e, html! {
+        div.g {
+            @for (t, v) in [("Déposé pour", d.qui()), ("Naissance", ne.map(crate::vues::date).unwrap_or_default()), ("Contact", d.contact.clone())] { div.f { span { (t) } span.v { (v) } } }
+        }
+        (doc.vue())
+        h2 { "À quelle fiche ?" }
+        div.g { label.f { select name="personne" required aria-label="Adhérent" {
+            option value="" { "Choisir" }
+            @for (i, a) in l.iter().enumerate() { option value=(a.id) selected[i == 0 && proche] { (a.nom) " " (a.prenom) ", " (crate::vues::date(a.naissance)) } }
+        } } }
+        p.foot { "Si la personne n'est pas dans la liste, inscrivez-la d'abord : le document attendra ici." }
+        button.p.esp { "Rattacher" }
+        button.t.ko type="button" hx-post={"/documents/" (id) "/supprimer"} hx-target="#dlg" hx-confirm={"Refuser et effacer le document déposé pour " (d.qui()) " ?"} { "Refuser et effacer" }
+    }))
+}
+pub async fn rattacher(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
+    Ok(vue_rattacher(&st, id, None).await?.into_response())
+}
+#[derive(Deserialize)]
+pub struct Choix {
+    #[serde(default)]
+    personne: String,
+}
+pub async fn enregistrer_rattachement(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, Form(q): Form<Choix>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    let a = match q.personne.parse() {
+        Ok(p) => un(&st.db, &c, p).await?,
+        Err(_) => return Ok(a_corriger(vue_rattacher(&st, id, Some("Choisissez la fiche.")).await?)),
+    };
+    a.adhesion_id.ok_or(Erreur::Introuvable)?;
+    let mut tx = st.db.begin().await?;
+    // Dossier déjà en règle : le fichier est seulement conservé. Sinon il reste à vérifier.
+    let n = sqlx::query("UPDATE document SET personne_id = $1, declare = NULL, etat = CASE WHEN $2 THEN 'accepte' ELSE 'attente' END WHERE id = $3 AND declare IS NOT NULL").bind(a.id).bind(a.doc_type.is_some()).bind(id).execute(&mut *tx).await?.rows_affected();
+    if n == 0 {
+        return Err(Erreur::Introuvable);
+    }
+    journal::ecrire(&mut tx, Some(u.id), "document_depose", "documents", Some(a.id), json!({"texte": "rattaché par le bureau"})).await?;
+    tx.commit().await?;
+    Ok(aller(&format!("/adherents/{}?onglet=dossier&m=doc_rattache", a.id)))
+}
+
+/// Efface les fichiers plus vieux que la durée choisie. Appelé au démarrage, puis chaque jour.
+pub async fn purger(st: &Etat) -> anyhow::Result<u64> {
+    let ans = super::inscriptions::options(st).await?.conservation.max(1);
+    let mut tx = st.db.begin().await?;
+    let n = sqlx::query("DELETE FROM document WHERE depose_le < now() - make_interval(years => $1)").bind(ans).execute(&mut *tx).await?.rows_affected();
+    if n > 0 {
+        journal::ecrire(&mut tx, None, "suppression", "documents", None, json!({"texte": format!("{n} fichier(s) de plus de {ans} an(s), effacement automatique")})).await?;
+    }
+    tx.commit().await?;
+    Ok(n)
 }
 
 // ---- Suite d'une demande d'inscription ----

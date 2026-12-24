@@ -55,6 +55,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let n = |g: Genre| tous.iter().filter(|a| !g.fait(a)).count();
     let l: Vec<&Adherent> = tous.iter().filter(|a| !g.fait(a) && (d.cours.is_empty() || c.categorie(a.naissance).is_some_and(|k| k.cours == d.cours))).collect();
     let (deposes, l): (Vec<&Adherent>, Vec<&Adherent>) = l.into_iter().partition(|a| g == Genre::Documents && a.depose);
+    let libres = if g == Genre::Documents && u.peut(Action::VoirSante) { super::documents::a_rattacher(&st).await? } else { vec![] };
     let url = format!("/validations/{}", g.code());
     let lien = |k: &str| format!("{url}?{}", serde_html_form::to_string([("cours", k)]).unwrap_or_default());
     let cadre = Cadre::charger(&st, &u, "validations", d.m).await?;
@@ -69,6 +70,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
             a href=(url) aria-current=[d.cours.is_empty().then_some("true")] { "Tous" }
             @for k in c.cours() { a href=(lien(k)) aria-current=[(d.cours == k).then_some("true")] { (k) } }
         }
+        (super::documents::vue_a_rattacher(&libres))
         @if !deposes.is_empty() {
             h2 { "Déposés en ligne, à vérifier" }
             div.g { @for a in &deposes {

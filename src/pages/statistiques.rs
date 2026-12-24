@@ -242,7 +242,7 @@ pub async fn pdf(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Q
 
 type Colonne = (&'static str, &'static str, fn(&Adherent, &Contexte) -> String);
 /// Jamais de données de santé ici.
-const COLONNES: [Colonne; 22] = [
+const COLONNES: [Colonne; 23] = [
     ("nom", "Nom", |a, _| a.nom.clone()),
     ("prenom", "Prénom", |a, _| a.prenom.clone()),
     ("naissance", "Naissance", |a, _| date(a.naissance)),
@@ -260,7 +260,8 @@ const COLONNES: [Colonne; 22] = [
     ("licence", "Licence", |a, _| a.licence.clone().unwrap_or_default()),
     ("numero", "N° licence", |a, _| a.licence_numero.clone().unwrap_or_default()),
     ("certificat", "Certificat", |a, _| a.doc_type.clone().unwrap_or_default()),
-    ("image", "Droit à l'image", |a, _| if a.droit_image == Some(true) { "oui" } else { "non" }.into()),
+    ("image", "Image, standard", |a, _| if a.droit_image == Some(true) { "oui" } else { "non" }.into()),
+    ("reseaux", "Image, réseaux sociaux", |a, _| if a.image_reseaux == Some(true) { "oui" } else { "non" }.into()),
     ("du", "Dû (€)", |a, _| nombre(a.du)),
     ("paye", "Payé (€)", |a, _| nombre(a.paye)),
     ("reste", "Reste (€)", |a, _| nombre(a.reste())),

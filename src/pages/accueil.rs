@@ -24,6 +24,7 @@ pub async fn accueil(State(st): State<Etat>, Extension(u): Extension<Utilisateur
     let anciens: i64 = sqlx::query_scalar("SELECT count(*) FROM personne p WHERE NOT EXISTS (SELECT 1 FROM adhesion a WHERE a.personne_id = p.id AND a.saison_id = $1)").bind(c.saison_id).fetch_one(&st.db).await?;
     let cheques: (i64, i64) = sqlx::query_as("SELECT count(*), coalesce(sum(centimes), 0)::bigint FROM reglement WHERE etat = 'recu' AND mois <= $1").bind(auj()).fetch_one(&st.db).await?;
     let demandes = super::inscriptions::en_attente(&st).await?;
+    let libres = if u.peut(Action::VoirSante) { super::documents::a_rattacher(&st).await?.len() } else { 0 };
     let annules: Vec<Paiement> = if modif { sqlx::query_as(&format!("{PAIEMENT} WHERE r.etat IN ('annule','rejete') AND r.clos_le > now() - interval '30 days' ORDER BY r.clos_le DESC LIMIT 5")).fetch_all(&st.db).await? } else { vec![] };
     let alerte = if u.peut(Action::Administrer) { super::reglages::alerte_sauvegardes(&st).await? } else { None };
     let ligne = |href: &str, t: &str, d: &str, n: usize| html! { a.r href=(href) { div { strong { (t) } small { (d) } } span.num { (n) } (ic("suite")) } };
@@ -43,7 +44,7 @@ pub async fn accueil(State(st): State<Etat>, Extension(u): Extension<Utilisateur
                 (ligne("/paiements", "Paiements à recevoir", &format!("Reste {}", euros(l.iter().map(|a| a.reste().max(0)).sum())), n(&|a| a.reste() > 0)))
                 @if modif {
                     @if demandes > 0 { (ligne("/demandes", "Inscriptions à valider", "Reçues en ligne", demandes as usize)) }
-                    @let a_voir = n(&|a| a.depose);
+                    @let a_voir = n(&|a| a.depose) + libres;
                     @if a_voir > 0 { (ligne("/validations/documents", "Certificats à vérifier", "Déposés en ligne", a_voir)) }
                     (ligne("/cheques", "Chèques à déposer", &format!("Prévus ce mois-ci ou avant, {}", euros(cheques.1)), cheques.0 as usize))
                     (ligne("/validations/licences", "Licences à valider", if c.federations.is_empty() { "Pour la saison" } else { "Par fédération" }, n(&|a| a.licence.is_none())))

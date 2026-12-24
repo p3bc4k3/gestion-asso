@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::types::Json;
 
-use super::adherents::{ADHERENT, Adherent, Contexte, auj, ecrire_sante};
+use super::adherents::{ADHERENT, Adherent, Contexte, IMAGE_RESEAUX, IMAGE_STANDARD, auj, ecrire_sante};
 use super::documents::{self, Document};
 use super::saisie::{Echec, Saisie, creer_tx, reinscrire_tx, valider};
 use crate::auth::{jeton, noter_essai};
@@ -21,10 +21,18 @@ use crate::{Etat, journal};
 
 const MEMBRES_MAX: usize = 8;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub ouverte: bool,
+    /// Page publique de dépôt d'un certificat.
+    pub depot: bool,
+    /// Années de conservation des certificats, puis effacement automatique.
+    pub conservation: i32,
+    /// Site de l'association, où l'on revient en quittant.
+    pub site: String,
+    /// Texte du règlement intérieur, montré dans le formulaire.
+    pub reglement_texte: String,
     /// Adresse du règlement intérieur à lire avant d'accepter.
     pub reglement: String,
     /// Texte montré après l'envoi : ce qu'il reste à fournir.
@@ -32,7 +40,12 @@ pub struct Options {
     /// Montrer une estimation du montant à la famille.
     pub tarif: bool,
 }
-async fn options(st: &Etat) -> sqlx::Result<Options> {
+impl Default for Options {
+    fn default() -> Self {
+        Options { ouverte: false, depot: true, conservation: 5, site: String::new(), reglement_texte: String::new(), reglement: String::new(), fin: String::new(), tarif: false }
+    }
+}
+pub async fn options(st: &Etat) -> sqlx::Result<Options> {
     sqlx::query_scalar::<_, Json<Options>>("SELECT inscription FROM reglages").fetch_optional(&st.db).await.map(|o| o.map(|o| o.0).unwrap_or_default())
 }
 
@@ -60,6 +73,7 @@ struct Contenu {
     ville: String,
     lieu: String,
     droit_image: String,
+    image_reseaux: String,
     membres: Vec<Membre>,
 }
 /// Ce que le navigateur envoie : une liste par question posée à chaque membre.
@@ -77,6 +91,7 @@ pub struct Formulaire {
     ville: String,
     lieu: String,
     droit_image: String,
+    image_reseaux: String,
     envoi: String,
     reglement: Option<String>,
     /// Champ caché : seul un robot le remplit.
@@ -98,7 +113,7 @@ impl Formulaire {
         Contenu {
             responsable_nom: net(&c.responsable_nom, 60), responsable_prenom: net(&c.responsable_prenom, 60), tel1: net(&c.tel1, 30), tel2: net(&c.tel2, 30),
             email: net(&c.email, 200), email2: net(&c.email2, 200), adresse: net(&c.adresse, 200), code_postal: net(&c.code_postal, 12), ville: net(&c.ville, 80),
-            lieu: net(&c.lieu, 20), droit_image: net(&c.droit_image, 3),
+            lieu: net(&c.lieu, 20), droit_image: net(&c.droit_image, 3), image_reseaux: net(&c.image_reseaux, 3),
             membres: (0..n).map(|i| Membre { nom: l(&self.nom, i, 80), prenom: l(&self.prenom, i, 80), sexe: l(&self.sexe, i, 1), naissance: l(&self.naissance, i, 10), grade: l(&self.grade, i, 40), sante: l(&self.sante, i, 1000), pass_code: l(&self.pass_code, i, 40) }).collect(),
         }
     }
@@ -115,7 +130,7 @@ impl Contenu {
             responsable: if adultes { String::new() } else { responsable.trim().to_string() },
             tel1: self.tel1.clone(), tel2: self.tel2.clone(), email: self.email.clone(), email2: self.email2.clone(), adresse: self.adresse.clone(), code_postal: self.code_postal.clone(), ville: self.ville.clone(),
             federation: c.federations.first().cloned().unwrap_or_default(),
-            reglement: Some("1".into()), droit_image: (self.droit_image == "oui").then(|| "1".into()),
+            reglement: Some("1".into()), droit_image: (self.droit_image == "oui").then(|| "1".into()), image_reseaux: (self.image_reseaux == "oui").then(|| "1".into()),
             ..Default::default()
         }
     }
@@ -123,8 +138,8 @@ impl Contenu {
         if [&self.responsable_nom, &self.responsable_prenom, &self.tel1, &self.email, &self.adresse, &self.code_postal, &self.ville].iter().any(|t| t.is_empty()) {
             return Err("Il manque une information sur le responsable : nom, prénom, téléphone, e-mail ou adresse.".into());
         }
-        if !["oui", "non"].contains(&self.droit_image.as_str()) {
-            return Err("Répondez oui ou non pour le droit à l'image.".into());
+        if [&self.droit_image, &self.image_reseaux].iter().any(|x| !["oui", "non"].contains(&x.as_str())) {
+            return Err("Répondez aux deux questions sur le droit à l'image.".into());
         }
         if self.membres.is_empty() {
             return Err("Ajoutez au moins une personne à inscrire.".into());
@@ -181,13 +196,17 @@ fn bloc_membre(m: &Membre, c: &Contexte) -> Markup {
         }
     }
 }
-fn vue(k: &Contenu, envoi: &str, o: &Options, c: &Contexte, erreur: Option<&str>) -> Markup {
+const OUI_NON: [(&str, &str); 2] = [("oui", "J'autorise"), ("non", "Je refuse")];
+fn vue(k: &Contenu, envoi: &str, accepte: bool, o: &Options, c: &Contexte, erreur: Option<&str>) -> Markup {
     let lieux: Vec<(String, &str)> = c.lieux.iter().map(|l| (l.0.to_string(), l.1.as_str())).collect();
     let lieux: Vec<(&str, &str)> = lieux.iter().map(|l| (l.0.as_str(), l.1)).collect();
     let vide = [Membre::default()];
     html! {
         form #fi hx-post="/inscription" hx-target="this" hx-swap="outerHTML show:window:top" hx-disabled-elt="find button.p" hx-disinherit="hx-disabled-elt" {
             @if let Some(e) = erreur { p.msg.ko role="alert" { (e) } }
+            // Dans le formulaire : ces liens disparaissent une fois la demande envoyée.
+            a.t href="/inscription/quitter" data-quitter="" { "Quitter" }
+            @if o.depot { p.foot { "Déjà inscrit ? " a href="/certificat" { "Déposer seulement un certificat ou une attestation" } } }
             input type="hidden" name="envoi" value=(envoi);
             div.cache aria-hidden="true" { input name="site" tabindex="-1" autocomplete="off"; }
             h2 { "Responsable légal, ou vous-même si vous êtes majeur" }
@@ -200,11 +219,18 @@ fn vue(k: &Contenu, envoi: &str, o: &Options, c: &Contexte, erreur: Option<&str>
             div.g { (q("adresse", "Adresse", &k.adresse, "text", true, "street-address")) (q("code_postal", "Code postal", &k.code_postal, "text", true, "postal-code")) (q("ville", "Ville", &k.ville, "text", true, "address-level2")) }
             div #membres { @for m in if k.membres.is_empty() { &vide[..] } else { &k.membres[..] } { (bloc_membre(m, c)) } }
             button.p.sec.esp type="button" hx-get="/inscription/membre" hx-target="#membres" hx-swap="beforeend" { "Ajouter une autre personne" }
-            h2 { "Pour finir" }
-            div.g { (liste("lieu", "Lieu principal", &k.lieu, &lieux)) (liste("droit_image", "Droit à l'image", &k.droit_image, &[("oui", "J'autorise"), ("non", "Je refuse")])) (coche("reglement", "J'accepte le règlement intérieur", false, true)) }
-            p.foot { @if !o.reglement.is_empty() { a href=(o.reglement) target="_blank" rel="noopener" { "Lire le règlement intérieur" } ". " } "Droit à l'image : photos prises pendant les cours et les compétitions, pour la communication de l'association." }
+            h2 { "Lieu principal" }
+            div.g { (liste("lieu", "Où ?", &k.lieu, &lieux)) }
+            h2 { "Règlement intérieur" }
+            @if !o.reglement_texte.is_empty() { div.lecture tabindex="0" role="region" aria-label="Texte du règlement intérieur" { (avec_liens(&o.reglement_texte)) } }
+            @if !o.reglement.is_empty() { p.foot { a href=(o.reglement) target="_blank" rel="noopener" { "Ouvrir le règlement intérieur" } } }
+            div.g { (coche("reglement", "J'ai lu et j'accepte le règlement intérieur", accepte, true)) }
+            h2 { "Droit à l'image" }
+            div.g { (liste("droit_image", "Usage standard", &k.droit_image, &OUI_NON)) (liste("image_reseaux", "Réseaux sociaux", &k.image_reseaux, &OUI_NON)) }
+            p.foot { "Photos et vidéos prises pendant les cours et les compétitions. Usage standard : " (IMAGE_STANDARD.to_lowercase()) ". Réseaux sociaux : " (IMAGE_RESEAUX) ". Chaque réponse est indépendante et peut être changée à tout moment." }
             @if o.tarif { div hx-post="/inscription/tarif" hx-trigger="load, change from:#fi delay:300ms" hx-include="#fi" hx-target="this" hx-swap="innerHTML" {} }
             button.p.esp type="submit" { "Envoyer la demande" }
+            a.t.esp href="/inscription/quitter" data-quitter="" { "Quitter sans envoyer" }
             p.foot { "Ces informations servent uniquement à gérer l'inscription. Elles sont lues par le bureau et, pour la santé, par les personnes autorisées. Vous pouvez demander à les voir, les corriger ou les supprimer." }
         }
     }
@@ -227,8 +253,25 @@ pub async fn page(State(st): State<Etat>) -> Resultat {
     if c.lieux.len() == 1 {
         k.lieu = c.lieux[0].0.to_string();
     }
-    let corps = if o.ouverte { vue(&k, &jeton(), &o, &c, None) } else { html! { p.msg { "Les inscriptions en ligne ne sont pas ouvertes pour le moment. Contactez l'association." } } };
-    Ok(habiller(&st, &c, corps).await?.into_response())
+    let corps = if o.ouverte { vue(&k, &jeton(), false, &o, &c, None) } else { html! { p.msg { "Les inscriptions en ligne ne sont pas ouvertes pour le moment. Contactez l'association." } } };
+    Ok(habiller(&st, &c, html! {
+        (corps)
+        @if !o.ouverte && o.depot { p.foot { a href="/certificat" { "Déposer un certificat ou une attestation" } } }
+    }).await?.into_response())
+}
+#[derive(Deserialize)]
+pub struct Fin {
+    fini: Option<String>,
+}
+/// Dernière page : après un envoi, ou en partant sans envoyer.
+pub async fn quitter(State(st): State<Etat>, axum::extract::Query(q): axum::extract::Query<Fin>) -> Resultat {
+    let o = options(&st).await?;
+    let fini = q.fini.is_some();
+    Ok(page_simple(if fini { "C'est terminé" } else { "Inscription quittée" }, html! {
+        p.sub { (if fini { "Merci. Vous pouvez fermer cette page." } else { "Rien n'a été envoyé. Vous pouvez fermer cette page." }) }
+        @if !o.site.is_empty() { a.p.esp.bt href=(o.site) { "Retour au site" } }
+        @if !fini { a.t.esp href="/inscription" { "Recommencer l'inscription" } }
+    }).into_response())
 }
 pub async fn membre(State(st): State<Etat>) -> Resultat {
     if !options(&st).await?.ouverte {
@@ -260,7 +303,7 @@ pub async fn envoyer(State(st): State<Etat>, Form(f): Form<Formulaire>) -> Resul
     }
     let c = Contexte::charger(&st.db).await?;
     let k = f.contenu();
-    let refuser = |e: &str| Ok(a_corriger(vue(&k, &f.envoi, &o, &c, Some(e))));
+    let refuser = |e: &str| Ok(a_corriger(vue(&k, &f.envoi, f.reglement.is_some(), &o, &c, Some(e))));
     if f.prenom.len() > MEMBRES_MAX {
         return refuser(&format!("{MEMBRES_MAX} personnes au plus par demande. Faites une seconde demande pour les autres."));
     }
@@ -271,6 +314,7 @@ pub async fn envoyer(State(st): State<Etat>, Form(f): Form<Formulaire>) -> Resul
         @if !o.fin.is_empty() || depot.is_some() { h2 { "Ce qu'il reste à faire" } }
         (avec_liens(&o.fin))
         @if let Some(j) = depot { a.p.esp.bt href={"/depot/" (j)} { "Déposer le certificat ou l'attestation" } p.foot { "Vous pouvez aussi le faire plus tard : gardez l'adresse de la page qui s'ouvre. Elle est valable 60 jours." } }
+        a.t.esp href="/inscription/quitter?fini=1" { "Terminer" }
     } };
     if !f.site.is_empty() {
         return Ok(merci(None).into_response());
@@ -329,10 +373,11 @@ pub async fn demandes(State(st): State<Etat>, Extension(u): Extension<Utilisateu
             @for d in &attente { button.r hx-get={"/demandes/" (d.id)} hx-target="#dlg" { div { strong { (d.resume) } small { "Reçue le " (d.cree_le.format("%d/%m/%Y à %H:%M")) } } (ic("suite")) } }
             @if attente.is_empty() { p.empty { "Aucune demande en attente" } }
         }
-        h2 { "Lien à donner aux familles" }
+        h2 { "Liens à donner aux familles" }
         div.g {
-            @if o.ouverte { label.f { input #lien readonly value=(lien) aria-label="Lien d'inscription"; button.t type="button" data-copier="#lien" { "Copier" } } }
+            @if o.ouverte { label.f { span { "Inscription" } input #lien readonly value=(lien) aria-label="Lien d'inscription"; button.t type="button" data-copier="#lien" { "Copier" } } }
             @else { p.empty { "Les inscriptions en ligne sont fermées" } }
+            @if o.depot { label.f { span { "Certificat seul" } input #lien2 readonly value=(documents::adresse(&st, &h, "/certificat")) aria-label="Lien de dépôt de certificat"; button.t type="button" data-copier="#lien2" { "Copier" } } }
             @if u.peut(Action::Administrer) { button.r.t hx-get="/reglages/inscription" hx-target="#dlg" { "Ouvrir, fermer et régler le formulaire" } }
         }
         @if o.ouverte { p.foot { a href="/inscription" target="_blank" { "Voir le formulaire" } " comme une famille." } }
@@ -416,7 +461,7 @@ fn vue_demande(id: i64, d: &Dossier, c: &Contexte, u: &Utilisateur, e: Option<&s
         h2 { "Famille" }
         div.g {
             (ligne("Responsable", &format!("{} {}", k.responsable_prenom, k.responsable_nom))) (ligne("Téléphone", &k.tel1)) (ligne("Autre téléphone", &k.tel2)) (ligne("E-mail", &k.email)) (ligne("Autre e-mail", &k.email2))
-            (ligne("Adresse", &format!("{}, {} {}", k.adresse, k.code_postal, k.ville))) (ligne("Lieu principal", lieu)) (ligne("Droit à l'image", if k.droit_image == "oui" { "Autorisé" } else { "Refusé" }))
+            (ligne("Adresse", &format!("{}, {} {}", k.adresse, k.code_postal, k.ville))) (ligne("Lieu principal", lieu)) (ligne("Image, standard", if k.droit_image == "oui" { "Autorisé" } else { "Refusé" })) (ligne("Image, réseaux sociaux", if k.image_reseaux == "oui" { "Autorisé" } else { "Refusé" }))
             label.f { span { "Rattacher à" } select name="famille" { @for (i, (f, t, _)) in d.familles.iter().enumerate() { option value=(f) selected[i == 0] { (t) } } option value="" { "Nouvelle famille" } } }
         }
         @if !change.is_empty() { p.foot.att { "Coordonnées qui seront remplacées : " @for (i, (t, a, n)) in change.iter().enumerate() { @if i > 0 { " ; " } (t) " « " (a) " » par « " (n) " »" } "." } }
@@ -526,15 +571,28 @@ pub async fn refuser(State(st): State<Etat>, Extension(u): Extension<Utilisateur
 pub struct Reglage {
     ouverte: Option<String>,
     tarif: Option<String>,
+    depot: Option<String>,
+    #[serde(default)]
+    conservation: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    reglement_texte: String,
     reglement: String,
     fin: String,
 }
 fn vue_reglage(o: &Options, lien: &str, e: Option<&str>) -> Markup {
     let qr = qrcode::QrCode::new(lien).ok().map(|q| q.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).build());
     feuille("Formulaire d'inscription", Some("/reglages/inscription"), e, html! {
-        div.g { (coche("ouverte", "Inscriptions ouvertes", o.ouverte, false)) (coche("tarif", "Montrer une estimation du montant", o.tarif, false)) }
+        div.g { (coche("ouverte", "Inscriptions ouvertes", o.ouverte, false)) (coche("depot", "Page de dépôt de certificat ouverte", o.depot, false)) (coche("tarif", "Montrer une estimation du montant", o.tarif, false)) }
         h2 { "Règlement intérieur" }
-        div.g { label.f { input name="reglement" type="url" value=(o.reglement) placeholder="https://… (facultatif)" aria-label="Adresse du règlement intérieur"; } }
+        label.zone { textarea name="reglement_texte" rows="8" maxlength="20000" aria-label="Texte du règlement intérieur" placeholder="Collez ici le texte à lire avant d'accepter" { (o.reglement_texte) } }
+        div.g { label.f { span { "Ou un lien" } input name="reglement" type="url" value=(o.reglement) placeholder="https://… (facultatif)" aria-label="Adresse du règlement intérieur"; } }
+        h2 { "Certificats et retour" }
+        div.g {
+            label.f { span { "Effacer les certificats après" } select name="conservation" { @for n in 1..=10 { option value=(n) selected[n == o.conservation] { (n) " an" @if n > 1 { "s" } } } } }
+            label.f { span { "Site du club" } input name="site" type="url" value=(o.site) placeholder="https://… (facultatif)"; }
+        }
         h2 { "Message après l'envoi" }
         label.zone { textarea name="fin" rows="5" maxlength="1500" aria-label="Message après l'envoi" { (o.fin) } }
         p.foot { "Un bouton pour déposer le certificat ou l'attestation est ajouté tout seul en dessous. Une adresse en https:// devient un lien." }
@@ -546,9 +604,9 @@ pub async fn reglage(State(st): State<Etat>, h: HeaderMap) -> Resultat {
     Ok(vue_reglage(&options(&st).await?, &documents::adresse(&st, &h, "/inscription"), None).into_response())
 }
 pub async fn enregistrer_reglage(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, h: HeaderMap, Form(r): Form<Reglage>) -> Resultat {
-    let o = Options { ouverte: r.ouverte.is_some(), tarif: r.tarif.is_some(), reglement: r.reglement.trim().to_string(), fin: r.fin.replace('\r', "").trim().chars().take(1500).collect() };
-    if !o.reglement.is_empty() && (!o.reglement.starts_with("https://") || o.reglement.len() > 500 || o.reglement.contains(char::is_whitespace)) {
-        return Ok(a_corriger(vue_reglage(&o, &documents::adresse(&st, &h, "/inscription"), Some("L'adresse du règlement doit commencer par https://"))));
+    let o = Options { ouverte: r.ouverte.is_some(), tarif: r.tarif.is_some(), depot: r.depot.is_some(), conservation: r.conservation.parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(5), site: r.site.trim().to_string(), reglement_texte: r.reglement_texte.replace('\r', "").trim().chars().take(20000).collect(), reglement: r.reglement.trim().to_string(), fin: r.fin.replace('\r', "").trim().chars().take(1500).collect() };
+    if [&o.reglement, &o.site].iter().any(|l| !l.is_empty() && (!l.starts_with("https://") || l.len() > 500 || l.contains(char::is_whitespace))) {
+        return Ok(a_corriger(vue_reglage(&o, &documents::adresse(&st, &h, "/inscription"), Some("Les adresses doivent commencer par https://"))));
     }
     let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE reglages SET inscription = $1").bind(Json(&o)).execute(&mut *tx).await?;

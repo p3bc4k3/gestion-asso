@@ -43,6 +43,15 @@ async fn main() -> anyhow::Result<()> {
     let courrier = std::sync::Arc::new(courrier::Courrier::depuis_env(!cookie_sur)?);
     let etat = Etat { db, cookie_sur, double_auth: cookie_sur, courrier };
     courrier::reprendre(&etat).await?;
+    let e = etat.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(x) = gestion_asso::pages::documents::purger(&e).await {
+                tracing::error!("effacement des anciens certificats : {x:#}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+        }
+    });
     let adresse = std::env::var("ADRESSE").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let ecoute = tokio::net::TcpListener::bind(&adresse).await?;
     tracing::info!("à l'écoute sur http://{adresse}");

@@ -160,3 +160,16 @@ document.addEventListener('change', async e => {
 });
 // Formulaire d'inscription : retirer une personne ajoutée.
 document.addEventListener('click', e => { if (e.target.closest?.('[data-retirer-membre]')) { e.target.closest('.membre').remove(); document.getElementById('fi')?.dispatchEvent(new Event('change', { bubbles: true })); } });
+// Paiement : le montant se change librement, et la feuille dit ce qu'il restera.
+document.addEventListener('focusin', e => { if (e.target.id === 'montant') e.target.select(); });
+document.addEventListener('input', e => {
+  if (e.target.id !== 'montant') return;
+  const euros = c => (c / 100).toLocaleString('fr-FR', { minimumFractionDigits: c % 100 ? 2 : 0 }) + ' €';
+  const t = e.target.value.replace(/\s/g, '').replace(',', '.'), c = /^\d+(\.\d{1,2})?$/.test(t) ? Math.round(t * 100) : 0, r = +e.target.dataset.reste;
+  document.getElementById('payer').textContent = c ? 'Enregistrer ' + euros(c) : 'Enregistrer';
+  document.getElementById('restera').textContent = c > r ? 'Plus que le reste à régler : ' + euros(r) : c ? 'Restera à régler : ' + euros(r - c) : 'Reste à régler : ' + euros(r);
+});
+// Quitter l'inscription : prévenir seulement si quelque chose est écrit.
+document.addEventListener('click', e => {
+  if (e.target.closest?.('[data-quitter]') && [...document.querySelectorAll('#fi input:not([type=hidden]):not([type=checkbox]), #fi textarea')].some(x => x.value) && !confirm('Quitter sans envoyer ? Ce que vous avez écrit sera perdu.')) e.preventDefault();
+});

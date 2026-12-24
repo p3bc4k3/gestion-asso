@@ -58,9 +58,11 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 
 ### Certificats et attestations
 
-La famille dépose une photo ou un PDF (8 Mo au plus) depuis un lien personnel, sans compte : à la fin de l'inscription, dans l'e-mail de rappel, ou avec *Lien de dépôt pour la famille* dans la fiche. Le lien dure 60 jours et ne permet pas de relire les documents. Le bureau vérifie, puis accepte ou refuse ; un document refusé est effacé.
+La page publique `/certificat` sert à tout le monde : la famille indique le pratiquant et sa date de naissance. S'il est reconnu, le document arrive dans sa fiche ; sinon le bureau le rattache. La page ne dit jamais si une personne est connue.
 
-Les fichiers sont gardés dans la base, donc dans les sauvegardes, d'une saison à l'autre, jusqu'à ce qu'on les efface depuis la fiche. Un fichier effacé reste dans les anciennes sauvegardes tant qu'elles existent. Seuls les comptes autorisés à voir la santé peuvent les ouvrir, et chaque lecture est notée au journal.
+La famille peut aussi déposer une photo ou un PDF (8 Mo au plus) depuis un lien personnel, sans compte : à la fin de l'inscription, dans l'e-mail de rappel, ou avec *Lien de dépôt pour la famille* dans la fiche. Le lien dure 60 jours et ne permet pas de relire les documents. Le bureau vérifie, puis accepte ou refuse ; un document refusé est effacé.
+
+Les fichiers sont gardés dans la base, donc dans les sauvegardes, d'une saison à l'autre, pendant 5 ans (durée réglable dans *Plus > Inscriptions en ligne*), puis effacés automatiquement. On peut les effacer avant depuis la fiche. Un fichier effacé reste dans les anciennes sauvegardes tant qu'elles existent. Seuls les comptes autorisés à voir la santé peuvent les ouvrir, et chaque lecture est notée au journal.
 
 ### Faire essayer à distance
 

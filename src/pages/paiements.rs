@@ -219,8 +219,10 @@ fn vue(id: i64, l: &[Adherent], s: &Saisie, e: Option<&str>) -> Markup {
             div.g { @for a in &dus { label.f { span { (a.prenom) " " (a.nom) br; small { "Reste " (euros(a.reste())) } }
                 input type="checkbox" name="ids" id={"i" (a.id)} value=(a.adhesion_id.unwrap_or(0)) checked[s.ids.contains(&a.adhesion_id.unwrap_or(0))] hx-post=(ap) hx-trigger="change" hx-target="#dlg"; } } }
         } @else { @for a in &dus { input type="hidden" name="ids" value=(a.adhesion_id.unwrap_or(0)); p.msg { (a.prenom) " " (a.nom) } } }
-        label.amt { span.cache { "Montant en euros" } input #montant name="montant" inputmode="decimal" required value=(s.montant) autocomplete="off" hx-post=(ap) hx-trigger="change" hx-target="#dlg"; span { "€" } }
-        p.foot.centre { "Reste à régler : " (euros(reste)) }
+        // Avec plusieurs chèques, le total est repartagé par le serveur. Sinon rien ne bouge pendant la saisie.
+        @let partage = (s.mode == "cheque" && nb > 1).then_some(&ap);
+        label.amt { span.cache { "Montant en euros" } input #montant name="montant" inputmode="decimal" required value=(s.montant) autocomplete="off" data-reste=(reste) aria-describedby="restera" hx-post=[partage] hx-trigger=[partage.map(|_| "change")] hx-target="#dlg"; span { "€" } (ic("crayon")) }
+        p.foot.centre #restera { "Montant modifiable. Reste à régler : " (euros(reste)) }
         fieldset.seg { legend.cache { "Mode de paiement" } @for (k, t) in MODES { label { input type="radio" name="mode" id={"m-" (k)} value=(k) checked[s.mode == k] hx-post=(ap) hx-trigger="change" hx-target="#dlg"; span { (t) } } } }
         @if s.mode == "cheque" {
             div.g {
@@ -243,7 +245,7 @@ fn vue(id: i64, l: &[Adherent], s: &Saisie, e: Option<&str>) -> Markup {
                 @for i in 0..nb as usize { label.f { span { (if nb > 1 { format!("Numéro du chèque {}", i + 1) } else { "Numéro".into() }) } input name="numero" id={"n" (i)} value=(s.numero.get(i).unwrap_or(&vide)) placeholder="Facultatif" autocomplete="off"; } }
             }
         }
-        button.p.esp { "Enregistrer " (centimes(&s.montant).map(euros).unwrap_or_default()) }
+        button.p.esp #payer { "Enregistrer " (centimes(&s.montant).map(euros).unwrap_or_default()) }
         p.foot { "En cas d'erreur, un paiement s'annule avec un motif." }
     })
 }
