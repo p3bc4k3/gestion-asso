@@ -1,5 +1,6 @@
 //! Rappels par e-mail, et suivi de tous les e-mails envoyés.
 use axum::extract::{Extension, Path, State};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum_extra::extract::{Form, Query};
 use chrono::{DateTime, Local, Utc};
@@ -8,6 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::adherents::{Adherent, Contexte, inscrits};
+use super::documents;
 use crate::auth::jeton;
 use crate::courrier::{Courrier, vider};
 use crate::droits::Utilisateur;
@@ -50,7 +52,7 @@ fn besoins<'a>(l: &'a [Adherent], g: &str) -> Vec<Besoin<'a>> {
     let mut v: Vec<Besoin> = vec![];
     for a in l {
         let reste = if g == "certificat" { 0 } else { a.reste().max(0) };
-        let doc = g != "paiement" && a.doc_type.is_none();
+        let doc = g != "paiement" && a.doc_type.is_none() && !a.depose;
         if reste == 0 && !doc {
             continue;
         }
@@ -128,11 +130,14 @@ fn modele(g: &str) -> (String, String) {
         "deux" => ("Dossier à compléter", "Votre dossier est presque complet. Il reste :"),
         _ => ("Cotisation à régler", "Sauf erreur de notre part, il reste un montant à régler :"),
     };
-    (format!("{objet}, saison [saison]"), format!("Bonjour [responsable],\n\n{phrase}\n\n[détail]\n\nSi c'est déjà fait, ne tenez pas compte de ce message. Pour toute question, répondez simplement à cet e-mail.\n\nMerci,\n[association]"))
+    let depot = if g == "paiement" { "" } else { "Vous pouvez déposer le document en ligne, avec une photo ou un PDF :\n[lien]\n\n" };
+    (format!("{objet}, saison [saison]"), format!("Bonjour [responsable],\n\n{phrase}\n\n[détail]\n\n{depot}Si c'est déjà fait, ne tenez pas compte de ce message. Pour toute question, répondez simplement à cet e-mail.\n\nMerci,\n[association]"))
 }
-fn remplir(t: &str, b: &Besoin, saison: &str, association: &str) -> String {
+/// Montré dans l'aperçu : le vrai lien n'est créé qu'à l'envoi.
+const LIEN: &str = "(lien personnel de la famille)";
+fn remplir(t: &str, b: &Besoin, saison: &str, association: &str, lien: &str) -> String {
     // En un seul passage : un nom contenant « [détail] » ne déclenche pas un second remplacement.
-    let vars = [("[responsable]", b.nom.clone()), ("[détail]", b.detail()), ("[saison]", saison.into()), ("[association]", association.into())];
+    let vars = [("[responsable]", b.nom.clone()), ("[détail]", b.detail()), ("[saison]", saison.into()), ("[association]", association.into()), ("[lien]", lien.into())];
     let (mut r, mut reste) = (String::new(), t);
     while let Some(i) = reste.find('[') {
         r.push_str(&reste[..i]);
@@ -153,7 +158,7 @@ fn remplir(t: &str, b: &Besoin, saison: &str, association: &str) -> String {
 fn apercu_de(s: &Saisie, b: &[&Besoin], c: &Contexte, association: &str) -> Markup {
     html! { @if let Some(b) = b.first() {
         h2 { "Aperçu pour " (b.nom) }
-        div.pap { small { "À : " (b.email) } p { b { (remplir(&s.objet, b, &c.saison, association)) } } p.texte { (remplir(&s.corps, b, &c.saison, association)) } }
+        div.pap { small { "À : " (b.email) } p { b { (remplir(&s.objet, b, &c.saison, association, LIEN)) } } p.texte { (remplir(&s.corps, b, &c.saison, association, LIEN)) } }
     } }
 }
 fn vue(st: &Etat, s: &Saisie, b: &[&Besoin], c: &Contexte, association: &str, e: Option<&str>) -> Markup {
@@ -171,7 +176,7 @@ fn vue(st: &Etat, s: &Saisie, b: &[&Besoin], c: &Contexte, association: &str, e:
                 h2 { "Message" }
                 textarea.haut name="corps" id="c-corps" maxlength="5000" required aria-label="Message" { (s.corps) }
             }
-            p.foot { "[responsable], [détail], [saison] et [association] sont remplacés pour chaque famille." }
+            p.foot { "[responsable], [détail], [saison], [association] et [lien] sont remplacés pour chaque famille. [lien] est la page de dépôt du certificat, valable 60 jours." }
             div #apercu { (apercu_de(s, b, c, association)) }
             button.p.esp disabled[!st.courrier.pret()] { "Envoyer " (n) " e-mail" (pl) }
         }
@@ -200,7 +205,7 @@ pub async fn apercu(State(st): State<Etat>, Form(s): Form<Saisie>) -> Resultat {
 pub fn texte(s: &str, max: usize) -> String {
     s.trim().replace("\r\n", "\n").chars().filter(|c| !c.is_control() || *c == '\n').take(max).collect()
 }
-pub async fn envoyer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Form(mut s): Form<Saisie>) -> Resultat {
+pub async fn envoyer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, h: HeaderMap, Form(mut s): Form<Saisie>) -> Resultat {
     let c = Contexte::charger(&st.db).await?;
     let l = tries(&st, &c).await?;
     s.genre = genre(&s.genre).into();
@@ -222,10 +227,11 @@ pub async fn envoyer(State(st): State<Etat>, Extension(u): Extension<Utilisateur
     let mut tx = st.db.begin().await?;
     let mut n = 0;
     for (rang, x) in b.iter().enumerate() {
-        let objet = remplir(&s.objet, x, &c.saison, &nom);
+        let objet = remplir(&s.objet, x, &c.saison, &nom, "");
+        let lien = if s.corps.contains("[lien]") { documents::adresse(&st, &h, &format!("/depot/{}", documents::creer_lien(&mut tx, documents::Cible::Famille(x.famille)).await?)) } else { String::new() };
         // Un même envoi répété ne crée rien de plus.
         n += sqlx::query("INSERT INTO courriel (famille_id, genre, destinataire, objet, corps, auteur_id, envoi, rang) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
-            .bind(x.famille).bind(&s.genre).bind(x.email).bind(objet).bind(remplir(&s.corps, x, &c.saison, &nom)).bind(u.id).bind(&s.envoi).bind(rang as i32).execute(&mut *tx).await?.rows_affected();
+            .bind(x.famille).bind(&s.genre).bind(x.email).bind(objet).bind(remplir(&s.corps, x, &c.saison, &nom, &lien)).bind(u.id).bind(&s.envoi).bind(rang as i32).execute(&mut *tx).await?.rows_affected();
     }
     if n > 0 {
         journal::ecrire(&mut tx, Some(u.id), "rappel", "courriel", None, json!({"texte": format!("{} : {n} famille{}", GENRES.iter().find(|g| g.0 == s.genre).map_or("", |g| g.1), if n > 1 { "s" } else { "" }), "familles": b.iter().map(|x| x.famille).collect::<Vec<_>>()})).await?;

@@ -1067,3 +1067,131 @@ async fn inscription_en_ligne(_: PgPoolOptions, o: PgConnectOptions) {
     assert_eq!(nombre(&n.db, "SELECT count(*) FROM demande WHERE contenu::text LIKE '%Spam%'").await, 0);
     assert!(n.get("/journal").await.corps.contains("Demande d'inscription refusée") || n.get("/journal").await.corps.contains("Demande d&#39;inscription refusée"));
 }
+
+/// Dépôt d'un fichier, comme le navigateur.
+async fn deposer(n: &Nav, url: &str, qui: &str, nature: &str, fichier: &[u8]) -> Reponse {
+    let mut c = format!("--LIM\r\ncontent-disposition: form-data; name=\"qui\"\r\n\r\n{qui}\r\n--LIM\r\ncontent-disposition: form-data; name=\"nature\"\r\n\r\n{nature}\r\n--LIM\r\ncontent-disposition: form-data; name=\"fichier\"; filename=\"<b>.pdf\"\r\ncontent-type: text/html\r\n\r\n").into_bytes();
+    c.extend_from_slice(fichier);
+    c.extend_from_slice(b"\r\n--LIM--\r\n");
+    let r = Request::post(url).header("origin", "https://club.test").header("host", "club.test").header("cookie", &n.cookie).header("content-type", "multipart/form-data; boundary=LIM").body(Body::from(c)).unwrap();
+    let r = n.app.clone().oneshot(r).await.unwrap();
+    let vers = r.headers().get("hx-redirect").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    let code = r.status();
+    Reponse { code, vers, cookie: None, corps: String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned() }
+}
+fn lien_de(corps: &str) -> String {
+    let i = corps.find("/depot/").expect("lien de dépôt");
+    corps[i..i + 7 + 64].to_string()
+}
+const PDF: &[u8] = b"%PDF-1.4 certificat";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0 photo";
+
+#[sqlx::test]
+async fn certificat_depose_par_la_famille(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let famille = Nav { cookie: String::new(), ..n.clone() };
+    let id: i64 = sqlx::query_scalar("SELECT personne_id FROM adhesion WHERE doc_type IS NULL ORDER BY id LIMIT 1").fetch_one(&n.db).await.unwrap();
+    let qui = id.to_string();
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    let lien = lien_de(&saisie.post(&format!("/adherents/{id}/lien"), &[]).await.corps);
+    let nb = async || nombre(&n.db, "SELECT count(*) FROM document").await;
+    // Refusés : mauvais lien, autre famille, autre type, vide, trop lourd, nature inventée.
+    assert_eq!(famille.get(&format!("/depot/{}", "0".repeat(64))).await.code, StatusCode::NOT_FOUND);
+    assert_eq!(deposer(&famille, "/depot/x", &qui, "Certificat", PDF).await.code, StatusCode::NOT_FOUND);
+    let autre: i64 = sqlx::query_scalar("SELECT id FROM personne WHERE famille_id <> (SELECT famille_id FROM personne WHERE id = $1) LIMIT 1").bind(id).fetch_one(&n.db).await.unwrap();
+    assert_eq!(deposer(&famille, &lien, &autre.to_string(), "Certificat", PDF).await.code, StatusCode::NOT_FOUND);
+    let gros = [PDF, &vec![b'a'; 9 * 1024 * 1024]].concat();
+    for (f, nature, attendu) in [(&b"<html>"[..], "Certificat", "type de fichier"), (b"", "Certificat", "Choisissez"), (&gros, "Certificat", "trop lourd"), (PDF, "Autre", "certificat ou")] {
+        let r = deposer(&famille, &lien, &qui, nature, f).await;
+        assert!(r.code == StatusCode::UNPROCESSABLE_ENTITY && r.corps.contains(attendu), "{attendu} : {} {}", r.code, r.corps);
+    }
+    assert_eq!(nb().await, 0);
+    // Accepté : en attente, le dossier n'est pas encore en règle, et la famille n'est plus relancée.
+    let r = deposer(&famille, &lien, &qui, "Attestation", JPEG).await;
+    assert!(r.code == StatusCode::OK && r.corps.contains("Document déposé"), "{}", r.corps);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'document_depose' AND auteur_id IS NULL").await, 1);
+    let dossier = format!("/adherents/{id}?onglet=dossier");
+    assert!(n.get(&dossier).await.corps.contains("À vérifier") && n.get("/").await.corps.contains("Certificats à vérifier"));
+    assert!(n.get("/validations/documents").await.corps.contains("Déposés en ligne"));
+    let doc = nombre(&n.db, "SELECT id FROM document").await;
+    // Lecture réservée et tracée.
+    for u in [format!("/documents/{doc}"), format!("/documents/{doc}/voir"), format!("/adherents/{id}/documents")] {
+        assert_eq!(saisie.get(&u).await.code, StatusCode::FORBIDDEN, "{u}");
+        assert_eq!(famille.get(&u).await.vers, "/connexion");
+    }
+    assert!(!saisie.get(&dossier).await.corps.contains(&format!("/documents/{doc}")));
+    for _ in 0..2 {
+        let r = n.app.clone().oneshot(Request::get(format!("/documents/{doc}")).header("cookie", &n.cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!((r.headers()["content-type"].as_bytes(), r.headers()["cache-control"].as_bytes()), (&b"image/jpeg"[..], &b"no-store"[..]));
+        assert_eq!(&r.into_body().collect().await.unwrap().to_bytes()[..], JPEG);
+    }
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM journal WHERE action = 'consultation' AND objet = 'documents'").await, 1);
+    // Une page ajoutée pendant la vérification n'est pas acceptée sans avoir été vue.
+    deposer(&famille, &lien, &qui, "Attestation", PDF).await;
+    let url = format!("/adherents/{id}/documents");
+    let d = doc.to_string();
+    assert!(n.post(&url, &[("ids", &d), ("nature", "Certificat")]).await.vers.ends_with("m=document"));
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM document WHERE etat = 'attente'").await, 1);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM adhesion WHERE doc_type = 'Certificat' AND doc_le = current_date").await, 1);
+    let vu = famille.get(&lien).await.corps;
+    assert!(vu.contains("reçu et vérifié") && !vu.contains("/documents/"));
+    assert_eq!(deposer(&famille, &lien, &qui, "Certificat", PDF).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    // Validation retirée : tout est à revoir ; refuser efface.
+    let adh = adhesion_de(&n.db, id).await;
+    n.post("/validations/documents/retirer", &[("ids", &adh)]).await;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id::text FROM document WHERE etat = 'attente' ORDER BY id").fetch_all(&n.db).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(n.post(&format!("{url}/refuser"), &[("ids", &ids[0]), ("ids", &ids[1])]).await.vers.ends_with("m=doc_refuse"));
+    assert_eq!(nb().await, 0);
+    // Le bureau ajoute lui-même : reçu tout de suite, puis conservé jusqu'à ce qu'on l'efface.
+    assert!(deposer(&saisie, &format!("/adherents/{id}/document"), "", "Certificat", PDF).await.vers.ends_with("m=document"));
+    assert!(n.get(&dossier).await.corps.contains("Certificat reçu"));
+    let doc = nombre(&n.db, "SELECT id FROM document").await;
+    assert_eq!(saisie.post(&format!("/documents/{doc}/supprimer"), &[]).await.code, StatusCode::FORBIDDEN);
+    assert!(n.post(&format!("/documents/{doc}/supprimer"), &[]).await.vers.ends_with("m=doc_efface"));
+    // Lien expiré.
+    sqlx::query("DELETE FROM lien_depot").execute(&n.db).await.unwrap();
+    assert!(famille.get(&lien).await.corps.contains("plus valable"));
+}
+async fn adhesion_de(db: &PgPool, personne: i64) -> String {
+    sqlx::query_scalar("SELECT id::text FROM adhesion WHERE personne_id = $1 ORDER BY id DESC LIMIT 1").bind(personne).fetch_one(db).await.unwrap()
+}
+
+#[sqlx::test]
+async fn certificat_depose_avec_la_demande(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let famille = Nav { cookie: String::new(), ..n.clone() };
+    n.post("/reglages/inscription", &[("ouverte", "1"), ("reglement", ""), ("fin", "")]).await;
+    let demander = async |lettre: &str| {
+        let envoi = lettre.repeat(64);
+        let mut l = vec![("envoi", envoi.as_str()), ("responsable_prenom", "Ana"), ("responsable_nom", "Neuve"), ("tel1", "06 39 98 10 77"), ("email", "neuve@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "oui"), ("reglement", "1")];
+        for p in ["Zoé", "Max"] {
+            l.extend([("prenom", p), ("nom", "Neuve"), ("naissance", "2016-02-03"), ("sexe", "F"), ("grade", "Blanche"), ("sante", ""), ("pass_code", "")]);
+        }
+        let r = famille.post("/inscription", &l).await;
+        assert_eq!(r.code, StatusCode::OK, "{}", r.corps);
+        lien_de(&r.corps)
+    };
+    let lien = demander("a").await;
+    assert_ne!(lien, demander("a").await, "un renvoi redonne un lien");
+    for q in ["0", "1"] {
+        assert_eq!(deposer(&famille, &lien, q, "Certificat", PDF).await.code, StatusCode::OK);
+    }
+    assert_eq!(deposer(&famille, &lien, "2", "Certificat", PDF).await.code, StatusCode::NOT_FOUND);
+    let d = nombre(&n.db, "SELECT id FROM demande").await;
+    assert!(n.get(&format!("/demandes/{d}")).await.corps.contains("Déposé, 1 fichier"));
+    // Max n'est pas retenu : son fichier est effacé. Celui de Zoé la suit, et le lien reste valable.
+    n.post(&format!("/demandes/{d}/accepter"), &[("choix", "nouveau"), ("choix", "non"), ("famille", "")]).await;
+    let zoe = personne(&n.db, "Zoé").await;
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM document").await, 1);
+    assert_eq!(nombre(&n.db, "SELECT personne_id FROM document").await, zoe);
+    let vu = famille.get(&lien).await.corps;
+    assert!(vu.contains("Zoé") && vu.contains("en cours de vérification") && !vu.contains("Max"));
+    // Demande refusée : fichiers et lien disparaissent.
+    let lien = demander("b").await;
+    deposer(&famille, &lien, "0", "Certificat", PDF).await;
+    let d = nombre(&n.db, "SELECT max(id) FROM demande").await;
+    n.post(&format!("/demandes/{d}/refuser"), &[]).await;
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM document").await, 1);
+    assert_eq!(famille.get(&lien).await.code, StatusCode::NOT_FOUND);
+}

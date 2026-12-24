@@ -133,6 +133,8 @@ pub struct Adherent {
     pub pass_code: Option<String>,
     pub doc_type: Option<String>,
     pub doc_le: Option<NaiveDate>,
+    /// Un fichier déposé attend d'être vérifié.
+    pub depose: bool,
     pub federation: Option<String>,
     pub licence_offerte: Option<bool>,
     pub licence: Option<String>,
@@ -143,7 +145,7 @@ pub struct Adherent {
 }
 pub const ADHERENT: &str = "SELECT p.id, p.famille_id, p.nom, p.prenom, p.naissance, p.sexe, p.grade, p.tel, p.version,
   f.responsable, f.tel1, f.tel2, f.email, f.email2, f.adresse, f.code_postal, f.ville,
-  a.id AS adhesion_id, a.lieu_id, l.nom AS lieu, a.fratrie, a.reglement, a.droit_image, a.pass_code, a.doc_type, a.doc_le, a.federation, a.licence_offerte, a.licence, a.licence_numero, a.licence_le,
+  a.id AS adhesion_id, a.lieu_id, l.nom AS lieu, a.fratrie, a.reglement, a.droit_image, a.pass_code, a.doc_type, a.doc_le, a.doc_type IS NULL AND EXISTS (SELECT 1 FROM document d WHERE d.personne_id = p.id AND d.saison_id = a.saison_id AND d.etat = 'attente') AS depose, a.federation, a.licence_offerte, a.licence, a.licence_numero, a.licence_le,
   coalesce((SELECT sum(centimes) FROM adhesion_ligne x WHERE x.adhesion_id = a.id), 0)::bigint AS du,
   coalesce((SELECT sum(x.centimes) FROM affectation x JOIN reglement r ON r.id = x.reglement_id WHERE x.adhesion_id = a.id AND r.etat NOT IN ('annule','rejete')), 0)::bigint AS paye
   FROM personne p JOIN famille f ON f.id = p.famille_id
@@ -404,6 +406,7 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     let nom = format!("{} {}", a.prenom, a.nom);
     let ans = age(auj(), a.naissance);
     let paiements = if onglet == "paiements" { super::paiements::onglet(&st, &c, &a, modif).await? } else { html! {} };
+    let documents = if onglet == "dossier" { super::documents::de_la_personne(&st, id).await? } else { vec![] };
     let (venues, derniere): (i64, Option<NaiveDate>) =
         sqlx::query_as("SELECT count(*), max(s.le) FROM presence p JOIN seance s ON s.id = p.seance_id WHERE p.personne_id = $1 AND s.le >= make_date($2, 7, 1)").bind(id).bind(c.annee).fetch_one(&st.db).await?;
     let cadre = Cadre::charger(&st, &u, "adherents", o.m).await?;
@@ -426,12 +429,13 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
                     h2 { "Dossier " (c.saison) }
                     div.g {
                         div.r { div { "Règlement intérieur" } @if a.reglement == Some(true) { span.ok { "Accepté" } } @else { span.att { "Non accepté" } } }
-                        div.r { div { "Certificat médical" @if let Some(d) = a.doc_le { br; small { "Reçu le " (date(d)) } } } (etat_validation(&a, "documents", modif)) }
+                        div.r { div { "Certificat médical" @if let Some(d) = a.doc_le { br; small { "Reçu le " (date(d)) } } } @if a.depose { @if u.peut(Action::VoirSante) { button.t hx-get={(url) "/documents"} hx-target="#dlg" { "À vérifier" } } @else { span.att { "Déposé, à vérifier" } } } @else { (etat_validation(&a, "documents", modif)) } }
                         div.r { div { "Licence" @if let Some(d) = a.licence_le { br; small { "Validée le " (date(d)) @if let Some(n) = a.licence_numero.as_deref().filter(|n| !n.is_empty()) { ", n° " (n) } } } } (etat_validation(&a, "licences", modif)) }
                         div.r { div { "Droit à l'image" } @if a.droit_image == Some(true) { span { "Autorisé" } } @else { span.att { "Refusé" } } }
                         @if let Some(p) = a.pass_code.as_deref().filter(|p| !p.is_empty()) { div.r { div { "Pass'Sport" } span { (p) } } }
                     }
                 }
+                (super::documents::dans_la_fiche(&a, &documents, &u))
                 @if u.peut(Action::VoirSante) {
                     h2 { "Santé" }
                     div.g { button.r hx-get={(url) "/sante"} hx-target="#dlg" { div { "Voir les informations de santé" br; small { "Chaque consultation est notée au journal" } } (ic("suite")) } }

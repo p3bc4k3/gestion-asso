@@ -3,6 +3,7 @@ pub mod adherents;
 pub mod cautions;
 pub mod cheques;
 pub mod connexion;
+pub mod documents;
 pub mod factures;
 pub mod inscriptions;
 pub mod installation;

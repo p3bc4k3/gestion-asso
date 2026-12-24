@@ -56,6 +56,12 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 
 *Plus > Inscriptions en ligne* : ouvrir le formulaire, copier son lien ou afficher son QR code. Les familles remplissent la page `/inscription`, sans compte. Le bureau vérifie chaque demande avant qu'elle entre dans les adhérents ; les fiches déjà connues sont proposées. Une fois traitée, la demande est vidée de ses informations.
 
+### Certificats et attestations
+
+La famille dépose une photo ou un PDF (8 Mo au plus) depuis un lien personnel, sans compte : à la fin de l'inscription, dans l'e-mail de rappel, ou avec *Lien de dépôt pour la famille* dans la fiche. Le lien dure 60 jours et ne permet pas de relire les documents. Le bureau vérifie, puis accepte ou refuse ; un document refusé est effacé.
+
+Les fichiers sont gardés dans la base, donc dans les sauvegardes, d'une saison à l'autre, jusqu'à ce qu'on les efface depuis la fiche. Un fichier effacé reste dans les anciennes sauvegardes tant qu'elles existent. Seuls les comptes autorisés à voir la santé peuvent les ouvrir, et chaque lecture est notée au journal.
+
 ### Faire essayer à distance
 
 `Partager.cmd` (Windows) donne un lien temporaire vers l'essai de votre ordinateur, par un tunnel gratuit de Cloudflare. Seules les adresses e-mail indiquées peuvent entrer, avec un code reçu par e-mail. Le lien change à chaque fois et s'arrête avec Entrée. À réserver aux données fictives.

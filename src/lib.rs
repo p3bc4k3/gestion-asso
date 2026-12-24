@@ -13,6 +13,7 @@ pub mod pages;
 pub mod pdf;
 pub mod vues;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{Router, middleware};
 use sqlx::PgPool;
@@ -123,6 +124,14 @@ pub fn application(st: Etat) -> Router {
         .route("/demandes/{id}/accepter", post(inscriptions::accepter))
         .route("/demandes/{id}/refuser", post(inscriptions::refuser))
         .route("/reglages/inscription", get(inscriptions::reglage).post(inscriptions::enregistrer_reglage))
+        .route("/depot/{jeton}", get(documents::page).post(documents::deposer).layer(DefaultBodyLimit::max(documents::ENVOI_MAX)))
+        .route("/documents/{id}", get(documents::ouvrir))
+        .route("/documents/{id}/voir", get(documents::voir))
+        .route("/documents/{id}/supprimer", post(documents::supprimer))
+        .route("/adherents/{id}/documents", get(documents::verifier).post(documents::accepter))
+        .route("/adherents/{id}/documents/refuser", post(documents::refuser))
+        .route("/adherents/{id}/document", get(documents::ajout).post(documents::ajouter).layer(DefaultBodyLimit::max(documents::ENVOI_MAX)))
+        .route("/adherents/{id}/lien", post(documents::lien))
         .route("/reinscriptions", get(saisie::reinscriptions))
         .route("/validations/{genre}", get(validations::liste).post(validations::valider))
         .route("/validations/{genre}/confirmer", get(validations::confirmer))

@@ -137,5 +137,26 @@ document.addEventListener('click', e => {
   const n = e.target.dataset?.retirer;
   if (n) { document.querySelector(`[data-image=${n}]`).value = ''; poser(n, 'retirer', ''); }
 });
+// Certificat : la photo est réduite sur l'appareil. Elle part plus vite, et sans le lieu de prise de vue.
+document.addEventListener('change', async e => {
+  const c = e.target, f = c.files?.[0];
+  if (c.dataset?.photo === undefined) return;
+  const nom = c.parentNode.querySelector('span'), b = c.form.querySelector('button.p');
+  nom.textContent = f ? f.name : 'Photo ou PDF';
+  if (!f) return;
+  if (f.type.startsWith('image/')) {
+    b.disabled = true;
+    try {
+      const i = await createImageBitmap(f), k = Math.min(1, 2000 / Math.max(i.width, i.height)), t = document.createElement('canvas');
+      t.width = i.width * k | 0; t.height = i.height * k | 0;
+      const x = t.getContext('2d');
+      x.fillStyle = '#fff'; x.fillRect(0, 0, t.width, t.height); x.drawImage(i, 0, 0, t.width, t.height);
+      const o = await new Promise(r => t.toBlob(r, 'image/jpeg', .82)), l = new DataTransfer();
+      l.items.add(new File([o], 'photo.jpg', { type: 'image/jpeg' }));
+      c.files = l.files;
+    } catch { c.value = ''; nom.textContent = 'Photo illisible. Choisissez-en une autre, ou un PDF.'; }
+    b.disabled = false;
+  } else if (f.size > 8 * 1024 * 1024) { c.value = ''; nom.textContent = 'Fichier trop lourd (8 Mo au plus). Essayez une photo.'; }
+});
 // Formulaire d'inscription : retirer une personne ajoutée.
 document.addEventListener('click', e => { if (e.target.closest?.('[data-retirer-membre]')) { e.target.closest('.membre').remove(); document.getElementById('fi')?.dispatchEvent(new Event('change', { bubbles: true })); } });

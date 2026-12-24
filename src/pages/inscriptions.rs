@@ -10,6 +10,7 @@ use serde_json::json;
 use sqlx::types::Json;
 
 use super::adherents::{ADHERENT, Adherent, Contexte, auj, ecrire_sante};
+use super::documents::{self, Document};
 use super::saisie::{Echec, Saisie, creer_tx, reinscrire_tx, valider};
 use crate::auth::{jeton, noter_essai};
 use crate::droits::{Action, Utilisateur};
@@ -264,13 +265,15 @@ pub async fn envoyer(State(st): State<Etat>, Form(f): Form<Formulaire>) -> Resul
         return refuser(&format!("{MEMBRES_MAX} personnes au plus par demande. Faites une seconde demande pour les autres."));
     }
     // Le même message partout : la page ne dit jamais si une famille est déjà connue.
-    let merci = html! { div #fi {
+    let merci = |depot: Option<&str>| html! { div #fi {
         p.msg { b { "Votre demande est envoyée." } " Le bureau la vérifie avant de confirmer l'inscription." }
         div.g { @for m in &k.membres { div.r { div { strong { (m.prenom) " " (m.nom) } } } } }
-        @if !o.fin.is_empty() { h2 { "Ce qu'il reste à faire" } (avec_liens(&o.fin)) }
+        @if !o.fin.is_empty() || depot.is_some() { h2 { "Ce qu'il reste à faire" } }
+        (avec_liens(&o.fin))
+        @if let Some(j) = depot { a.p.esp.bt href={"/depot/" (j)} { "Déposer le certificat ou l'attestation" } p.foot { "Vous pouvez aussi le faire plus tard : gardez l'adresse de la page qui s'ouvre. Elle est valable 60 jours." } }
     } };
     if !f.site.is_empty() {
-        return Ok(merci.into_response());
+        return Ok(merci(None).into_response());
     }
     if let Err(e) = k.verifier(&c) {
         return refuser(&e);
@@ -281,26 +284,29 @@ pub async fn envoyer(State(st): State<Etat>, Form(f): Form<Formulaire>) -> Resul
     if f.envoi.len() != 64 {
         return refuser("Rechargez la page, puis recommencez.");
     }
-    let connu: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM demande WHERE envoi = $1)").bind(&f.envoi).fetch_one(&st.db).await?;
-    if connu {
-        return Ok(merci.into_response());
+    // Envoi répété (réseau coupé) : rien de plus n'est créé, mais le lien de dépôt est redonné.
+    let connu: Option<(i64, bool)> = sqlx::query_as("SELECT id, etat = 'attente' FROM demande WHERE envoi = $1").bind(&f.envoi).fetch_optional(&st.db).await?;
+    if let Some((d, attente)) = connu {
+        let lien = if attente { Some(documents::creer_lien(&mut *st.db.acquire().await?, documents::Cible::Demande(d)).await?) } else { None };
+        return Ok(merci(lien.as_deref()).into_response());
     }
     // Contre les envois en masse : par adresse, puis pour toute la page.
     if !noter_essai(&st.db, &format!("inscription:{}", normaliser(&k.email)), 5).await? || !noter_essai(&st.db, "inscription", 200).await? {
         return refuser("Trop de demandes pour le moment. Réessayez dans 15 minutes.");
     }
-    sqlx::query("INSERT INTO demande (saison_id, envoi, resume, contenu) VALUES ($1,$2,$3,$4) ON CONFLICT (envoi) DO NOTHING").bind(c.saison_id).bind(&f.envoi).bind(k.resume()).bind(Json(&k)).execute(&st.db).await?;
-    Ok(merci.into_response())
+    let mut tx = st.db.begin().await?;
+    let neuve: Option<i64> = sqlx::query_scalar("INSERT INTO demande (saison_id, envoi, resume, contenu) VALUES ($1,$2,$3,$4) ON CONFLICT (envoi) DO NOTHING RETURNING id").bind(c.saison_id).bind(&f.envoi).bind(k.resume()).bind(Json(&k)).fetch_optional(&mut *tx).await?;
+    let lien = match neuve {
+        Some(d) => Some(documents::creer_lien(&mut tx, documents::Cible::Demande(d)).await?),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(merci(lien.as_deref()).into_response())
 }
 
 // ---- Bureau ----
 pub async fn en_attente(st: &Etat) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT count(*) FROM demande WHERE etat = 'attente'").fetch_one(&st.db).await
-}
-fn adresse(st: &Etat, h: &HeaderMap) -> String {
-    let t = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
-    let https = st.cookie_sur || t("x-forwarded-proto") == Some("https");
-    format!("{}://{}/inscription", if https { "https" } else { "http" }, t("host").unwrap_or(""))
 }
 pub async fn demandes(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, axum::extract::Query(m): axum::extract::Query<Msg>, h: HeaderMap) -> Resultat {
     #[derive(sqlx::FromRow)]
@@ -314,7 +320,7 @@ pub async fn demandes(State(st): State<Etat>, Extension(u): Extension<Utilisateu
     let o = options(&st).await?;
     let l: Vec<Ligne> = sqlx::query_as("SELECT d.id, d.resume, d.cree_le, d.etat, u.nom AS par FROM demande d LEFT JOIN utilisateur u ON u.id = d.traite_par WHERE d.etat = 'attente' OR d.traite_le > now() - interval '30 days' ORDER BY d.etat <> 'attente', d.id DESC LIMIT 200").fetch_all(&st.db).await?;
     let (attente, faites): (Vec<_>, Vec<_>) = l.iter().partition(|d| d.etat == "attente");
-    let lien = adresse(&st, &h);
+    let lien = documents::adresse(&st, &h, "/inscription");
     let cadre = Cadre::charger(&st, &u, "demandes", m.m).await?;
     Ok(cadre.page("Inscriptions en ligne", html! {
         h1 { "Inscriptions en ligne" }
@@ -345,6 +351,7 @@ struct Dossier {
     /// Familles proposées, la plus probable d'abord.
     familles: Vec<(i64, String, i64)>,
     ancienne: Option<Adherent>,
+    documents: Vec<Document>,
 }
 async fn dossier(st: &Etat, c: &Contexte, id: i64) -> Resultat<Dossier> {
     let (resume, k): (String, Json<Contenu>) = sqlx::query_as("SELECT resume, contenu FROM demande WHERE id = $1 AND etat = 'attente'").bind(id).fetch_optional(&st.db).await?.ok_or(Erreur::Introuvable)?;
@@ -373,7 +380,8 @@ async fn dossier(st: &Etat, c: &Contexte, id: i64) -> Resultat<Dossier> {
         }
     }
     let ancienne = familles.first().and_then(|f| tous.iter().find(|a| a.famille_id == f.0).cloned());
-    Ok(Dossier { resume, k, fiches, familles, ancienne })
+    let documents = documents::de_la_demande(st, id).await?;
+    Ok(Dossier { resume, k, fiches, familles, ancienne, documents })
 }
 fn vue_demande(id: i64, d: &Dossier, c: &Contexte, u: &Utilisateur, e: Option<&str>) -> Markup {
     let k = &d.k;
@@ -383,7 +391,8 @@ fn vue_demande(id: i64, d: &Dossier, c: &Contexte, u: &Utilisateur, e: Option<&s
     let nouveau = k.membres.first().map(|m| k.saisie(m, c)).unwrap_or_default();
     let change: Vec<(&str, &str, &str)> = d.ancienne.iter().flat_map(|a| [("Responsable", &a.responsable, &nouveau.responsable), ("Téléphone", &a.tel1, &nouveau.tel1), ("E-mail", &a.email, &nouveau.email), ("Adresse", &a.adresse, &nouveau.adresse), ("Ville", &a.ville, &nouveau.ville)]).filter(|x| !x.1.is_empty() && normaliser(x.1) != normaliser(x.2)).map(|x| (x.0, x.1.as_str(), x.2.as_str())).collect();
     feuille("Demande d'inscription", Some(&format!("/demandes/{id}/accepter")), e, html! {
-        @for ((m, (l, exact)), x) in k.membres.iter().zip(&d.fiches).zip(&montants) {
+        @for (rang, ((m, (l, exact)), x)) in k.membres.iter().zip(&d.fiches).zip(&montants).enumerate() {
+            @let deposes: Vec<&Document> = d.documents.iter().filter(|d| d.rang == Some(rang as i32)).collect();
             @let ne = m.naissance.parse::<NaiveDate>().ok();
             @let deja = l.iter().any(|a| Some(a.id) == *exact && a.adhesion_id.is_some());
             h2 { (m.prenom) " " (m.nom) }
@@ -391,6 +400,7 @@ fn vue_demande(id: i64, d: &Dossier, c: &Contexte, u: &Utilisateur, e: Option<&s
                 @if let Some(n) = ne { (ligne("Naissance", &format!("{}, {} ans", date(n), age(auj(), n)))) (ligne("Catégorie", c.categorie(n).map_or("", |k| &k.nom))) }
                 (ligne("Sexe", match m.sexe.as_str() { "F" => "Féminin", _ => "Masculin" })) (ligne("Grade", &m.grade)) (ligne("Pass'Sport", &m.pass_code))
                 @if !m.sante.is_empty() { (ligne("Santé", if u.peut(Action::VoirSante) { &m.sante } else { "Renseignée, lecture réservée" })) }
+                (ligne("Certificat", &if deposes.is_empty() { "Pas encore déposé".to_string() } else { format!("Déposé, {} fichier{}", deposes.len(), if deposes.len() > 1 { "s" } else { "" }) }))
                 @if let Some(x) = x { (ligne("À régler", &euros(*x))) }
                 label.f { span { "Que faire ?" } select name="choix" {
                     option value="nouveau" selected[exact.is_none()] disabled[exact.is_some()] { "Créer une fiche" }
@@ -398,6 +408,7 @@ fn vue_demande(id: i64, d: &Dossier, c: &Contexte, u: &Utilisateur, e: Option<&s
                     option value="non" selected[deja] { "Ne pas inscrire" }
                 } }
             }
+            @if !deposes.is_empty() { p.foot { "Le document se vérifie après l'acceptation, depuis la fiche ou l'accueil." } }
             @if deja { p.foot.att { "Déjà inscrit cette saison." } }
             @else if exact.is_some() { p.foot { "Déjà connu : sa fiche sera reprise, avec son historique." } }
             @else if !l.is_empty() { p.foot.att { "Une fiche ressemblante existe. Vérifiez avant de créer." } }
@@ -457,8 +468,8 @@ async fn accepter_dans(st: &Etat, c: &Contexte, auteur: i64, id: i64, q: &Decisi
             famille = Some(f);
         }
     }
-    let mut faits = vec![];
-    for (m, x) in k.membres.iter().zip(&q.choix) {
+    let (mut faits, mut places) = (vec![], vec![]);
+    for (rang, (m, x)) in k.membres.iter().zip(&q.choix).enumerate() {
         if x == "non" {
             continue;
         }
@@ -490,7 +501,9 @@ async fn accepter_dans(st: &Etat, c: &Contexte, auteur: i64, id: i64, q: &Decisi
             ecrire_sante(&mut tx, auteur, personne, &m.sante).await?;
         }
         faits.push(m.prenom.as_str());
+        places.push((rang as i32, personne));
     }
+    documents::ranger(&mut tx, id, famille.ok_or(Echec::Panne(Erreur::Introuvable))?, &places).await?;
     clore(&mut tx, auteur, id, "acceptee", &format!("{resume} : inscrits {}", faits.join(", "))).await?;
     tx.commit().await?;
     Ok(())
@@ -502,6 +515,7 @@ async fn clore(c: &mut sqlx::PgConnection, auteur: i64, id: i64, etat: &str, tex
 pub async fn refuser(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>) -> Resultat {
     let mut tx = st.db.begin().await?;
     let r: Option<String> = sqlx::query_scalar("SELECT resume FROM demande WHERE id = $1 AND etat = 'attente' FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?;
+    documents::effacer(&mut tx, id).await?;
     clore(&mut tx, u.id, id, "refusee", &r.ok_or(Erreur::Introuvable)?).await?;
     tx.commit().await?;
     Ok(aller("/demandes?m=refusee"))
@@ -523,18 +537,18 @@ fn vue_reglage(o: &Options, lien: &str, e: Option<&str>) -> Markup {
         div.g { label.f { input name="reglement" type="url" value=(o.reglement) placeholder="https://… (facultatif)" aria-label="Adresse du règlement intérieur"; } }
         h2 { "Message après l'envoi" }
         label.zone { textarea name="fin" rows="5" maxlength="1500" aria-label="Message après l'envoi" { (o.fin) } }
-        p.foot { "Par exemple, comment fournir le certificat médical. Une adresse en https:// devient un lien." }
+        p.foot { "Un bouton pour déposer le certificat ou l'attestation est ajouté tout seul en dessous. Une adresse en https:// devient un lien." }
         button.p.esp { "Enregistrer" }
         @if let Some(q) = qr { h2 { "À afficher au club" } div.qr role="img" aria-label="QR code du formulaire" { (PreEscaped(q)) } p.foot { (lien) } }
     })
 }
 pub async fn reglage(State(st): State<Etat>, h: HeaderMap) -> Resultat {
-    Ok(vue_reglage(&options(&st).await?, &adresse(&st, &h), None).into_response())
+    Ok(vue_reglage(&options(&st).await?, &documents::adresse(&st, &h, "/inscription"), None).into_response())
 }
 pub async fn enregistrer_reglage(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, h: HeaderMap, Form(r): Form<Reglage>) -> Resultat {
     let o = Options { ouverte: r.ouverte.is_some(), tarif: r.tarif.is_some(), reglement: r.reglement.trim().to_string(), fin: r.fin.replace('\r', "").trim().chars().take(1500).collect() };
     if !o.reglement.is_empty() && (!o.reglement.starts_with("https://") || o.reglement.len() > 500 || o.reglement.contains(char::is_whitespace)) {
-        return Ok(a_corriger(vue_reglage(&o, &adresse(&st, &h), Some("L'adresse du règlement doit commencer par https://"))));
+        return Ok(a_corriger(vue_reglage(&o, &documents::adresse(&st, &h, "/inscription"), Some("L'adresse du règlement doit commencer par https://"))));
     }
     let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE reglages SET inscription = $1").bind(Json(&o)).execute(&mut *tx).await?;

@@ -43,9 +43,11 @@ pub async fn accueil(State(st): State<Etat>, Extension(u): Extension<Utilisateur
                 (ligne("/paiements", "Paiements à recevoir", &format!("Reste {}", euros(l.iter().map(|a| a.reste().max(0)).sum())), n(&|a| a.reste() > 0)))
                 @if modif {
                     @if demandes > 0 { (ligne("/demandes", "Inscriptions à valider", "Reçues en ligne", demandes as usize)) }
+                    @let a_voir = n(&|a| a.depose);
+                    @if a_voir > 0 { (ligne("/validations/documents", "Certificats à vérifier", "Déposés en ligne", a_voir)) }
                     (ligne("/cheques", "Chèques à déposer", &format!("Prévus ce mois-ci ou avant, {}", euros(cheques.1)), cheques.0 as usize))
                     (ligne("/validations/licences", "Licences à valider", if c.federations.is_empty() { "Pour la saison" } else { "Par fédération" }, n(&|a| a.licence.is_none())))
-                    (ligne("/validations/documents", "Certificats manquants", "Certificat ou attestation", n(&|a| a.doc_type.is_none())))
+                    (ligne("/validations/documents", "Certificats manquants", "Certificat ou attestation", n(&|a| a.doc_type.is_none() && !a.depose)))
                     (ligne("/reinscriptions", "Anciens à réinscrire", "Informations déjà connues", anciens as usize))
                 }
             }
