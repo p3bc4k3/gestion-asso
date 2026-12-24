@@ -1,5 +1,6 @@
 //! Création, modification et réinscription d'un adhérent.
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::Form;
 use chrono::NaiveDate;
@@ -12,8 +13,8 @@ use super::adherents::{ADHERENT, Adherent, Contexte, auj, un};
 use super::utilisateurs::email_valable;
 use crate::droits::Utilisateur;
 use crate::erreurs::{Erreur, Resultat};
-use crate::metier::{age, euros, lignes_cotisation, trouve};
-use crate::vues::{Cadre, a_corriger, aller, champ, choix, coche, feuille, ic, initiales};
+use crate::metier::{age, centimes, euros, lignes_cotisation, trouve};
+use crate::vues::{Cadre, a_corriger, aller, champ, choix, coche, feuille, ic, initiales, revenir};
 use crate::{Etat, journal};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -187,13 +188,79 @@ async fn total(c: &mut PgConnection, adhesion: i64) -> sqlx::Result<i64> {
 /// Applique les tarifs du jour à une inscription existante. Ne rend un montant que s'il change.
 pub async fn recalculer(tx: &mut PgConnection, c: &Contexte, auteur: i64, a: &Adherent) -> sqlx::Result<Option<i64>> {
     let Some(adh) = a.adhesion_id else { return Ok(None) };
-    let du = poser_lignes(tx, adh, "cotisation", &lignes_cotisation(&c.tarif, &c.situation(a.naissance, &a.grade, a.fratrie == Some(true), a.pass()))).await?
-        + poser_lignes(tx, adh, "licence", &c.lignes_licence(a.naissance, a.federation.as_deref().unwrap_or(""), a.licence_offerte == Some(true))).await?;
+    poser_lignes(tx, adh, "cotisation", &lignes_cotisation(&c.tarif, &c.situation(a.naissance, &a.grade, a.fratrie == Some(true), a.pass()))).await?;
+    poser_lignes(tx, adh, "licence", &c.lignes_licence(a.naissance, a.federation.as_deref().unwrap_or(""), a.licence_offerte == Some(true))).await?;
+    // Un ajustement décidé pour cette personne est conservé.
+    let du = total(tx, adh).await?;
     if du == a.du {
         return Ok(None);
     }
     journal::ecrire(tx, Some(auteur), "recalcul", "personne", Some(a.id), json!({"cotisation": [a.du, du]})).await?;
     Ok(Some(du))
+}
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Ajustement {
+    /// Montant dû affiché à l'ouverture : refuse d'écraser un changement fait entre-temps.
+    avant: i64,
+    montant: String,
+    motif: String,
+}
+/// Montant sans l'ajustement, puis motif de l'ajustement en cours.
+async fn tarif_normal(c: &mut PgConnection, adhesion: i64) -> sqlx::Result<(i64, Option<String>)> {
+    sqlx::query_as("SELECT coalesce(sum(centimes) FILTER (WHERE genre <> 'ajustement'), 0)::bigint, max(motif) FILTER (WHERE genre = 'ajustement') FROM adhesion_ligne WHERE adhesion_id = $1").bind(adhesion).fetch_one(c).await
+}
+async fn vue_ajuster(st: &Etat, a: &Adherent, s: Option<&Ajustement>, e: Option<&str>) -> Resultat<Markup> {
+    let (normal, motif) = tarif_normal(&mut *st.db.acquire().await?, a.adhesion_id.ok_or(Erreur::Introuvable)?).await?;
+    let montant = s.map_or_else(|| euros(a.du).replace([' ', '\u{a0}', '\u{202f}', '€'], ""), |s| s.montant.clone());
+    Ok(feuille("Montant dû", Some(&format!("/adherents/{}/montant", a.id)), e, html! {
+        input type="hidden" name="avant" value=(a.du);
+        p.msg { (a.prenom) " " (a.nom) }
+        div.g {
+            div.f { span { "Tarif normal" } b.num.leger { (euros(normal)) } }
+            @if a.paye > 0 { div.f { span { "Déjà payé" } b.num.leger { (euros(a.paye)) } } }
+        }
+        label.amt { span.cache { "Nouveau montant dû, en euros" } input name="montant" inputmode="decimal" required value=(montant) autocomplete="off" data-tout=""; span { "€" } (ic("crayon")) }
+        div.g { (champ("motif", "Motif", s.map_or(motif.as_deref().unwrap_or(""), |s| &s.motif), "text", false)) }
+        p.foot { "Montant total pour la saison, licence comprise. Le motif est gardé au journal et dans la fiche, jamais sur la facture." }
+        button.p.esp { "Enregistrer" }
+        @if motif.is_some() { button.t type="button" hx-post={"/adherents/" (a.id) "/montant"} hx-vals=(json!({"montant": format!("{}.{:02}", normal / 100, normal % 100)}).to_string()) hx-target="#dlg" { "Revenir au tarif normal, " (euros(normal)) } }
+    }))
+}
+pub async fn montant(State(st): State<Etat>, Path(id): Path<i64>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    Ok(vue_ajuster(&st, &un(&st.db, &c, id).await?, None, None).await?.into_response())
+}
+pub async fn ajuster(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>, h: HeaderMap, Form(s): Form<Ajustement>) -> Resultat {
+    let c = Contexte::charger(&st.db).await?;
+    let mut tx = st.db.begin().await?;
+    sqlx::query("SELECT 1 FROM famille WHERE id = (SELECT famille_id FROM personne WHERE id = $1) FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let a: Adherent = sqlx::query_as(&format!("{ADHERENT} WHERE p.id = $2 AND a.id IS NOT NULL")).bind(c.saison_id).bind(id).fetch_optional(&mut *tx).await?.ok_or(Erreur::Introuvable)?;
+    let adh = a.adhesion_id.ok_or(Erreur::Introuvable)?;
+    let (normal, ancien) = tarif_normal(&mut tx, adh).await?;
+    let motif: String = s.motif.trim().chars().filter(|c| !c.is_control()).take(200).collect();
+    let voulu = centimes(&s.montant).filter(|m| (0..=1_000_000).contains(m));
+    let erreur = match voulu {
+        _ if s.avant != a.du => Some("Le montant a changé entre-temps. Vérifiez, puis recommencez."),
+        None => Some("Indiquez un montant, par exemple 200 ou 200,50."),
+        Some(m) if m != normal && motif.is_empty() => Some("Indiquez un motif."),
+        _ => None,
+    };
+    if let Some(e) = erreur {
+        drop(tx);
+        return Ok(a_corriger(vue_ajuster(&st, &a, (s.avant == a.du).then_some(&s), Some(e)).await?));
+    }
+    let voulu = voulu.unwrap_or(normal);
+    let ecart = voulu - normal;
+    if voulu != a.du || (ecart != 0 && ancien.as_deref() != Some(motif.as_str())) {
+        let ligne = [("Ajustement".to_string(), ecart)];
+        poser_lignes(&mut tx, adh, "ajustement", if ecart == 0 { &[] } else { &ligne }).await?;
+        sqlx::query("UPDATE adhesion_ligne SET motif = $1 WHERE adhesion_id = $2 AND genre = 'ajustement'").bind(&motif).bind(adh).execute(&mut *tx).await?;
+        let texte = if ecart == 0 { "retour au tarif normal".to_string() } else { format!("motif : {motif}") };
+        journal::ecrire(&mut tx, Some(u.id), "ajustement", "personne", Some(id), json!({"cotisation": [a.du, voulu], "texte": texte})).await?;
+        tx.commit().await?;
+    }
+    Ok(revenir(&h, &format!("/adherents/{id}?onglet=paiements"), "ajuste"))
 }
 pub async fn recalculer_un(State(st): State<Etat>, Extension(u): Extension<Utilisateur>, Path(id): Path<i64>) -> Resultat {
     let c = Contexte::charger(&st.db).await?;

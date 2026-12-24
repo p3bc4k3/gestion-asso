@@ -73,6 +73,7 @@ pub fn application(st: Etat) -> Router {
         .route("/adherents/{id}/reinscrire", get(saisie::reinscrire).post(saisie::enregistrer_reinscription))
         .route("/adherents/calcul", post(saisie::calcul))
         .route("/adherents/{id}/recalculer", post(saisie::recalculer_un))
+        .route("/adherents/{id}/montant", get(saisie::montant).post(saisie::ajuster))
         .route("/adherents/{id}/paiement", get(paiements::nouveau).post(paiements::enregistrer))
         .route("/adherents/{id}/paiement/apercu", post(paiements::apercu))
         .route("/paiements", get(paiements::liste))
@@ -150,6 +151,6 @@ pub fn application(st: Etat) -> Router {
         .route("/reglages/saison", get(reglages::saison).post(reglages::ouvrir_saison))
         .route_layer(middleware::from_fn_with_state(st.clone(), auth::garde))
         .fallback(|| async { erreurs::Erreur::Introuvable })
-        .layer(middleware::from_fn(auth::entetes))
+        .layer(middleware::from_fn_with_state(st.clone(), auth::entetes))
         .with_state(st)
 }

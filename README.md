@@ -56,6 +56,13 @@ Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont g
 
 *Plus > Inscriptions en ligne* : ouvrir le formulaire, copier son lien ou afficher son QR code. Les familles remplissent la page `/inscription`, sans compte. Le bureau vérifie chaque demande avant qu'elle entre dans les adhérents ; les fiches déjà connues sont proposées. Une fois traitée, la demande est vidée de ses informations.
 
+### Intégrer le formulaire au site de l'association
+
+1. Dans *Plus > Inscriptions en ligne > Régler le formulaire*, indiquez l'adresse du site (`https://…`). Seul ce site pourra afficher le formulaire dans une de ses pages.
+2. Copiez le code proposé (*Intégrer au site du club*) dans la page du site.
+
+Le cadre s'adapte à la hauteur du formulaire grâce au petit script fourni ; sans lui, tout fonctionne, avec la hauteur fixe du cadre. Le logiciel doit être accessible en HTTPS. Seules les pages publiques d'inscription et de dépôt sont intégrables, jamais l'espace du bureau.
+
 ### Certificats et attestations
 
 La page publique `/certificat` sert à tout le monde : la famille indique le pratiquant et sa date de naissance. S'il est reconnu, le document arrive dans sa fiche ; sinon le bureau le rattache. La page ne dit jamais si une personne est connue.

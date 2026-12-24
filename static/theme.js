@@ -4,6 +4,8 @@ function theme() {
   let t = '';
   try { t = localStorage.getItem('theme') || ''; } catch {}
   if (t !== 'light' && t !== 'dark') t = '';
+  // Dans la page du club : toujours clair, pour aller avec le site autour.
+  if (window.self !== window.top) { t = 'light'; document.documentElement.dataset.integre = ''; }
   if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
   for (const c of document.querySelectorAll('[data-choix-theme]')) c.checked = c.value === t;
 }

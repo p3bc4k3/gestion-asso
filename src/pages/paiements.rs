@@ -119,7 +119,7 @@ pub async fn liste(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
 
 /// Onglet « Paiements » de la fiche.
 pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx::Result<Markup> {
-    let lignes: Vec<(String, i64, String)> = sqlx::query_as("SELECT libelle, centimes, genre FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY genre, id").bind(a.adhesion_id).fetch_all(&st.db).await?;
+    let lignes: Vec<(String, i64, String)> = sqlx::query_as("SELECT CASE WHEN motif = '' THEN libelle ELSE libelle || ' : ' || motif END, centimes, genre FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY genre = 'ajustement', genre, id").bind(a.adhesion_id).fetch_all(&st.db).await?;
     let l: Vec<Paiement> = sqlx::query_as(&format!("{PAIEMENT} WHERE r.saison_id = $1 AND r.id IN (SELECT reglement_id FROM affectation WHERE adhesion_id = $2) ORDER BY r.le DESC, r.mois, r.id"))
         .bind(c.saison_id).bind(a.adhesion_id).fetch_all(&st.db).await?;
     let parts: Vec<(i64, i64)> = sqlx::query_as("SELECT reglement_id, centimes FROM affectation WHERE adhesion_id = $1").bind(a.adhesion_id).fetch_all(&st.db).await?;
@@ -152,10 +152,11 @@ pub async fn onglet(st: &Etat, c: &Contexte, a: &Adherent, modif: bool) -> sqlx:
             (cautions)
             div.g.esp { details { summary { "Détail du montant dû : " (euros(a.du)) }
                 @for (t, m, _) in &lignes { div.r { div { (t) } span.num { (euros(*m)) } } }
-                @if lignes.iter().any(|x| x.2 == "licence") { div.r { div { "Cotisation + licence" br; small { (euros(somme("cotisation"))) " + " (euros(somme("licence"))) } } b.num { (euros(a.du)) } } }
+                @if somme("ajustement") == 0 && lignes.iter().any(|x| x.2 == "licence") { div.r { div { "Cotisation + licence" br; small { (euros(somme("cotisation"))) " + " (euros(somme("licence"))) } } b.num { (euros(a.du)) } } }
                 @else { div.r { div { strong { "Total" } } b.num { (euros(a.du)) } } }
             } }
-            @if modif { button.t.esp hx-post={"/adherents/" (a.id) "/recalculer"} hx-target="#dlg" { "Recalculer avec les tarifs actuels" } }
+            @if modif { button.t.esp hx-get={"/adherents/" (a.id) "/montant"} hx-target="#dlg" { (ic("crayon")) "Modifier le montant dû" } }
+            @if modif { button.t hx-post={"/adherents/" (a.id) "/recalculer"} hx-target="#dlg" { "Recalculer avec les tarifs actuels" } }
         }
     })
 }
@@ -247,6 +248,10 @@ fn vue(id: i64, l: &[Adherent], s: &Saisie, e: Option<&str>) -> Markup {
         }
         button.p.esp #payer { "Enregistrer " (centimes(&s.montant).map(euros).unwrap_or_default()) }
         p.foot { "En cas d'erreur, un paiement s'annule avec un motif." }
+        // Un prix convenu avec la famille : c'est le dû qui change, pas le versement.
+        details.plus { summary { "Changer le montant dû" }
+            div.g { @for a in &dus { button.r type="button" hx-get={"/adherents/" (a.id) "/montant"} hx-target="#dlg" { div { (a.prenom) " " (a.nom) } span.num { (euros(a.du)) } (ic("suite")) } } }
+        }
     })
 }
 

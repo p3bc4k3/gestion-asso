@@ -66,7 +66,7 @@ document.addEventListener('click', e => {
   if (copie) {
     const c = document.querySelector(copie.dataset.copier);
     c.select();
-    navigator.clipboard?.writeText(c.value).then(() => { copie.textContent = 'Lien copié'; }, () => {});
+    navigator.clipboard?.writeText(c.value).then(() => { copie.textContent = 'Copié'; }, () => {});
   }
   for (const m of document.querySelectorAll('details.mn[open]')) if (!m.contains(t)) m.open = false;
 });
@@ -169,7 +169,25 @@ document.addEventListener('input', e => {
   document.getElementById('payer').textContent = c ? 'Enregistrer ' + euros(c) : 'Enregistrer';
   document.getElementById('restera').textContent = c > r ? 'Plus que le reste à régler : ' + euros(r) : c ? 'Restera à régler : ' + euros(r - c) : 'Reste à régler : ' + euros(r);
 });
-// Quitter l'inscription : prévenir seulement si quelque chose est écrit.
+// Quitter l'inscription : demander deux fois si quelque chose est écrit. Pas de boîte de dialogue : elle est bloquée dans une page intégrée.
 document.addEventListener('click', e => {
-  if (e.target.closest?.('[data-quitter]') && [...document.querySelectorAll('#fi input:not([type=hidden]):not([type=checkbox]), #fi textarea')].some(x => x.value) && !confirm('Quitter sans envoyer ? Ce que vous avez écrit sera perdu.')) e.preventDefault();
+  const a = e.target.closest?.('[data-quitter]');
+  if (!a || a.dataset.sur !== undefined || ![...document.querySelectorAll('#fi input:not([type=hidden]):not([type=checkbox]), #fi textarea')].some(x => x.value)) return;
+  e.preventDefault();
+  const t = a.textContent;
+  a.dataset.sur = ''; a.textContent = 'Tout sera perdu. Touchez encore pour quitter';
+  setTimeout(() => { delete a.dataset.sur; a.textContent = t; }, 5000);
 });
+document.addEventListener('focusin', e => { if (e.target.dataset?.tout !== undefined) e.target.select(); });
+// Page intégrée au site du club : dire sa hauteur, et où regarder après un envoi ou un changement de page.
+if (window.self !== window.top) {
+  const dire = m => parent.postMessage({ gestionAsso: m }, '*'), corps = document.querySelector('main');
+  const voir = y => requestAnimationFrame(() => dire({ voir: y }));
+  new ResizeObserver(() => dire({ hauteur: corps.offsetTop + corps.offsetHeight + 8 })).observe(corps);
+  if (document.referrer.startsWith(location.origin + '/')) voir(0);
+  document.addEventListener('htmx:afterSettle', e => {
+    if (!['fi', 'depots'].includes(e.detail.elt?.id)) return;
+    const m = document.querySelector('#' + e.detail.elt.id + ' .msg');
+    voir(m ? m.getBoundingClientRect().top + scrollY : 0);
+  });
+}

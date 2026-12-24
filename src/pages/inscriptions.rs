@@ -269,7 +269,7 @@ pub async fn quitter(State(st): State<Etat>, axum::extract::Query(q): axum::extr
     let fini = q.fini.is_some();
     Ok(page_simple(if fini { "C'est terminé" } else { "Inscription quittée" }, html! {
         p.sub { (if fini { "Merci. Vous pouvez fermer cette page." } else { "Rien n'a été envoyé. Vous pouvez fermer cette page." }) }
-        @if !o.site.is_empty() { a.p.esp.bt href=(o.site) { "Retour au site" } }
+        @if !o.site.is_empty() { a.p.esp.bt href=(o.site) target="_top" { "Retour au site" } }
         @if !fini { a.t.esp href="/inscription" { "Recommencer l'inscription" } }
     }).into_response())
 }
@@ -313,7 +313,7 @@ pub async fn envoyer(State(st): State<Etat>, Form(f): Form<Formulaire>) -> Resul
         div.g { @for m in &k.membres { div.r { div { strong { (m.prenom) " " (m.nom) } } } } }
         @if !o.fin.is_empty() || depot.is_some() { h2 { "Ce qu'il reste à faire" } }
         (avec_liens(&o.fin))
-        @if let Some(j) = depot { a.p.esp.bt href={"/depot/" (j)} { "Déposer le certificat ou l'attestation" } p.foot { "Vous pouvez aussi le faire plus tard : gardez l'adresse de la page qui s'ouvre. Elle est valable 60 jours." } }
+        @if let Some(j) = depot { a.p.esp.bt href={"/depot/" (j)} target="_top" { "Déposer le certificat ou l'attestation" } p.foot { "Vous pouvez aussi le faire plus tard : gardez l'adresse de la page qui s'ouvre. Elle est valable 60 jours." } }
         a.t.esp href="/inscription/quitter?fini=1" { "Terminer" }
     } };
     if !f.site.is_empty() {
@@ -381,6 +381,17 @@ pub async fn demandes(State(st): State<Etat>, Extension(u): Extension<Utilisateu
             @if u.peut(Action::Administrer) { button.r.t hx-get="/reglages/inscription" hx-target="#dlg" { "Ouvrir, fermer et régler le formulaire" } }
         }
         @if o.ouverte { p.foot { a href="/inscription" target="_blank" { "Voir le formulaire" } " comme une famille." } }
+        @if o.ouverte || o.depot {
+            h2 { "Intégrer au site du club" }
+            @if let Some(site) = crate::auth::origines(&o.site) {
+                p.foot { "Collez ce code dans la page de votre site, à la place de l'ancien formulaire. Autorisé pour : " (site.replace(' ', " et ")) "." }
+                @for (i, (oui, titre, chemin)) in [(o.ouverte, "Formulaire d'inscription", "/inscription"), (o.depot, "Dépôt de certificat", "/certificat")].into_iter().enumerate() { @if oui {
+                    @let code = format!("<iframe src=\"{}\" title=\"{titre}\" width=\"100%\" height=\"2200\" frameborder=\"0\"></iframe>\n<script src=\"{}\" async></script>", documents::adresse(&st, &h, chemin), documents::adresse(&st, &h, "/static/integrer.js"));
+                    label.zone { span { (titre) } textarea id={"code" (i)} readonly rows="6" { (code) } }
+                    button.t type="button" data-copier={"#code" (i)} { "Copier le code" }
+                } }
+            } @else { p.foot { "Indiquez d'abord l'adresse du site du club dans les réglages du formulaire : lui seul pourra afficher la page." } }
+        }
         @if !faites.is_empty() {
             h2 { "Traitées depuis 30 jours" }
             div.g { @for d in &faites { div.r { div { strong { (d.resume) } small { (if d.etat == "acceptee" { "Acceptée" } else { "Refusée" }) @if let Some(p) = &d.par { " par " (p) } } } } } }

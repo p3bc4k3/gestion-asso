@@ -12,6 +12,7 @@ pub async fn statique(Path(f): Path<String>) -> Resultat {
     let (t, c): (&str, &'static [u8]) = match f.as_str() {
         "app.css" => ("text/css; charset=utf-8", include_bytes!("../static/app.css")),
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/app.js")),
+        "integrer.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/integrer.js")),
         "theme.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/theme.js")),
         "htmx.min.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/htmx.min.js")),
         "icone.svg" => ("image/svg+xml", include_bytes!("../static/icone.svg")),
@@ -95,6 +96,7 @@ fn message(code: &str) -> Option<&'static str> {
         "doc_rattache" => "Document rattaché à la fiche",
         "doc_refuse" => "Document refusé et effacé",
         "doc_efface" => "Fichier effacé",
+        "ajuste" => "Montant dû enregistré",
         "retire" => "Validation retirée",
         "sante" => "Informations de santé enregistrées",
         "compte" => "Compte enregistré",

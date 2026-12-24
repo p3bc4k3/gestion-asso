@@ -1268,3 +1268,63 @@ async fn reglement_lu_et_quitter(_: PgPoolOptions, o: PgConnectOptions) {
     let fin = famille.get("/inscription/quitter?fini=1").await.corps;
     assert!(fin.contains("terminé") && fin.contains("https://club.exemple.fr"));
 }
+
+#[sqlx::test]
+async fn montant_du_ajuste(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    // Quelqu'un qui n'a encore rien payé.
+    let (id, adh, du): (i64, i64, i64) = sqlx::query_as("SELECT a.personne_id, a.id, (SELECT sum(centimes)::bigint FROM adhesion_ligne WHERE adhesion_id = a.id) FROM adhesion a WHERE a.saison_id = (SELECT saison_id FROM reglages) AND NOT EXISTS (SELECT 1 FROM affectation WHERE adhesion_id = a.id) ORDER BY a.id LIMIT 1").fetch_one(&n.db).await.unwrap();
+    let url = format!("/adherents/{id}/montant");
+    let total = format!("SELECT sum(centimes)::bigint FROM adhesion_ligne WHERE adhesion_id = {adh}");
+    let (avant, normal) = (du.to_string(), format!("{}", du / 100));
+    for (av, m, motif, attendu) in [(&avant, "200", "", "motif"), (&avant, "-5", "x", "montant"), (&avant, "abc", "x", "montant"), (&"1".to_string(), "200", "x", "entre-temps")] {
+        let r = n.post(&url, &[("avant", av), ("montant", m), ("motif", motif)]).await;
+        assert!(r.code == StatusCode::UNPROCESSABLE_ENTITY && r.corps.contains(attendu), "{attendu}");
+    }
+    assert_eq!(nombre(&n.db, &total).await, du);
+    let motif = "geste <commercial>";
+    assert!(n.post(&url, &[("avant", &avant), ("montant", "150,50"), ("motif", motif)]).await.vers.contains("m=ajuste"));
+    assert_eq!(nombre(&n.db, &total).await, 15050);
+    let fiche = n.get(&format!("/adherents/{id}?onglet=paiements")).await.corps;
+    assert!(fiche.contains("Ajustement : geste &lt;commercial&gt;"));
+    assert!(n.get("/journal").await.corps.contains("Montant dû modifié"));
+    // Le recalcul des tarifs garde l'ajustement ; un second remplace le premier.
+    n.post(&format!("/adherents/{id}/recalculer"), &[]).await;
+    assert_eq!(nombre(&n.db, &total).await, 15050);
+    n.post(&url, &[("avant", "15050"), ("montant", "100"), ("motif", motif)]).await;
+    assert_eq!(nombre(&n.db, &total).await, 10000);
+    // Le motif reste interne : ni dans l'aperçu de la facture, ni dans la facture figée.
+    let f = n.get(&format!("/factures/nouvelle?personne={id}")).await;
+    assert!(!f.corps.contains("commercial"));
+    // Tarif normal : l'ajustement disparaît, sans motif à donner.
+    n.post(&url, &[("avant", "10000"), ("montant", &normal), ("motif", "")]).await;
+    assert_eq!(nombre(&n.db, &total).await, du);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM adhesion_ligne WHERE genre = 'ajustement'").await, 0);
+    let lecture = n.comme(compte(&n.db, Role::Lecture, false).await).await;
+    assert_eq!(lecture.get(&url).await.code, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn formulaire_integrable_par_le_site_du_club(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let cadre = async |url: &str| {
+        let r = n.app.clone().oneshot(Request::get(url).header("cookie", &n.cookie).body(Body::empty()).unwrap()).await.unwrap();
+        let c = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+        assert!(c.contains("script-src 'self'") && r.headers().contains_key("x-content-type-options"));
+        c.split("frame-ancestors ").nth(1).unwrap().to_string()
+    };
+    assert_eq!(cadre("/inscription").await, "'none'", "sans site réglé");
+    assert!(n.get("/demandes").await.corps.contains("Inscriptions en ligne"));
+    n.post("/reglages/inscription", &[("ouverte", "1"), ("depot", "1"), ("reglement", ""), ("fin", ""), ("site", "https://www.Club.exemple.fr/accueil")]).await;
+    for u in ["/inscription", "/certificat", "/inscription/quitter?fini=1"] {
+        assert_eq!(cadre(u).await, "https://club.exemple.fr https://www.club.exemple.fr", "{u}");
+    }
+    for u in ["/", "/adherents", "/connexion", "/depot/x", "/paiements"] {
+        assert_eq!(cadre(u).await, "'none'", "{u}");
+    }
+    let page = n.get("/demandes").await.corps;
+    assert!(page.contains("&lt;iframe src=") && page.contains("/static/integrer.js"));
+    for s in ["https://a.fr; script-src *", "https://a.fr'", "http://a.fr", "https://", "https://é.fr"] {
+        assert_eq!(gestion_asso::auth::origines(s), None, "{s}");
+    }
+}

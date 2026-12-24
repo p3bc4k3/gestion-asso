@@ -203,14 +203,27 @@ pub async fn garde(State(st): State<Etat>, mut req: Request, suite: Next) -> Res
     Ok(suite.run(req).await)
 }
 
-pub async fn entetes(req: Request, suite: Next) -> Response {
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'";
+/// Pages que le site de l'association peut montrer dans un cadre. Aucune ne se sert d'une session.
+const INTEGRABLES: [&str; 3] = ["/inscription", "/inscription/quitter", "/certificat"];
+/// « https://club.fr/inscription » : l'origine, avec et sans www. Rien si l'adresse contient autre chose qu'un nom de site.
+pub fn origines(site: &str) -> Option<String> {
+    let hote = site.strip_prefix("https://")?.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if hote.is_empty() || !hote.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c)) {
+        return None;
+    }
+    let nu = hote.strip_prefix("www.").unwrap_or(&hote);
+    Some(format!("https://{nu} https://www.{nu}"))
+}
+pub async fn entetes(State(st): State<Etat>, req: Request, suite: Next) -> Response {
     let statique = req.uri().path().starts_with("/static/");
+    let cadre = if INTEGRABLES.contains(&req.uri().path()) { crate::pages::inscriptions::options(&st).await.ok().and_then(|o| origines(&o.site)) } else { None };
     let mut r = suite.run(req).await;
     let h = r.headers_mut();
+    h.insert("content-security-policy", HeaderValue::from_str(&format!("{CSP}; frame-ancestors {}", cadre.as_deref().unwrap_or("'none'"))).unwrap_or(HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'")));
     let mut pose = |n: &'static str, v: &'static str| {
         h.insert(n, HeaderValue::from_static(v));
     };
-    pose("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
     pose("x-content-type-options", "nosniff");
     pose("referrer-policy", "same-origin");
     pose("cache-control", if statique { "public, max-age=3600" } else { "no-store" });

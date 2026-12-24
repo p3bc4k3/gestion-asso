@@ -435,6 +435,7 @@ fn libelle(action: &str, objet: &str) -> String {
         "rejete" => return "Chèque rejeté".into(),
         "depot" => return "Dépôt en banque".into(),
         "encaissement" => return "Chèques encaissés".into(),
+        "ajustement" => return "Montant dû modifié".into(),
         "recalcul" => return "Montant recalculé".into(),
         "facture" => return "Facture créée".into(),
         "avoir" => return "Avoir créé".into(),

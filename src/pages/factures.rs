@@ -201,7 +201,7 @@ async fn preparer(c: &mut sqlx::PgConnection, cx: &Contexte, l: &[&Adherent]) ->
     let a = l.first().ok_or(Erreur::Introuvable)?;
     let mut personnes = vec![];
     for a in l {
-        let mut lignes: Vec<(String, i64)> = sqlx::query_as("SELECT libelle, centimes FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY genre, id").bind(a.adhesion_id).fetch_all(&mut *c).await?;
+        let mut lignes: Vec<(String, i64)> = sqlx::query_as("SELECT libelle, centimes FROM adhesion_ligne WHERE adhesion_id = $1 ORDER BY genre = 'ajustement', genre, id").bind(a.adhesion_id).fetch_all(&mut *c).await?;
         // « Cotisation Judo — Benjamins — 2026-2027 »
         for x in lignes.iter_mut().filter(|x| x.0 == "Cotisation") {
             x.0 = [presentation.cotisation.as_str(), cx.categorie(a.naissance).map_or("", |k| &k.nom), &cx.saison].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" — ");
