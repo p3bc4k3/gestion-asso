@@ -34,6 +34,8 @@ if ($Zero) {
     if ($LASTEXITCODE -ne 0) { Arreter "L'effacement a échoué. Copiez les dernières lignes ci-dessus." }
 }
 
+# Un partage resté actif, si sa fenêtre a été fermée par la croix.
+cmd /c "docker rm -f gestion-asso-partage >nul 2>&1"
 Write-Host "Préparation du logiciel. La première fois, comptez plusieurs minutes."
 docker compose build
 if ($LASTEXITCODE -ne 0) { Arreter "La construction a échoué. Copiez les dernières lignes ci-dessus." }

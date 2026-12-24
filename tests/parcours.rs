@@ -977,3 +977,13 @@ async fn encaisser_depuis_la_liste(_: PgPoolOptions, o: PgConnectOptions) {
         assert!(plus.contains(&format!("href=\"{u}\"")), "{u}");
     }
 }
+
+#[sqlx::test]
+async fn compte_bureau_seulement_en_demonstration(_: PgPoolOptions, o: PgConnectOptions) {
+    let db = restreint(o).await;
+    assert!(demo::compte_bureau(&db).await.is_err(), "jamais dans une vraie base");
+    demo::remplir(&db).await.unwrap();
+    demo::compte_bureau(&db).await.unwrap();
+    demo::compte_bureau(&db).await.unwrap();
+    assert_eq!(nombre(&db, "SELECT count(*) FROM utilisateur WHERE role = 'saisie' AND NOT sante").await, 1);
+}

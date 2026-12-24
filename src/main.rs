@@ -23,6 +23,10 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", if neuf { "Configuration appliquée." } else { "Configuration déjà appliquée, rien à faire." });
             return Ok(());
         }
+        Some("compte-bureau") => {
+            anyhow::ensure!(std::env::var("ESSAI_LOCAL").as_deref() == Ok("1"), "réservé à un essai (ESSAI_LOCAL=1)");
+            return demo::compte_bureau(&db).await;
+        }
         Some("acces") => {
             let email = std::env::args().nth(2).context("indiquez l'adresse e-mail du compte")?;
             let jeton = utilisateurs::lien_de_secours(&db, &email).await?;

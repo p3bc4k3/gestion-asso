@@ -12,6 +12,8 @@ use crate::pages::installation::creer_association;
 pub const EMAIL: &str = "demo@exemple.fr";
 pub const MOT_DE_PASSE: &str = "demonstration-locale";
 
+pub const EMAIL_BUREAU: &str = "bureau@exemple.fr";
+
 struct F(&'static str, [&'static str; 7], &'static [(&'static str, &'static str, &'static str, &'static str, usize, bool, bool)]);
 // Famille : nom, [responsable, tél. 1, tél. 2, e-mail, adresse, code postal, ville], membres (prénom, naissance, sexe, grade, lieu, licence, document)
 const FAMILLES: &[F] = &[
@@ -29,6 +31,14 @@ const ANCIENS: &[F] = &[
     F("Rossi", ["", "06 39 98 10 23", "", "rossi@exemple.fr", "2 impasse du Moulin", "99200", "Bourg-Exemple"], &[("Nadia", "1990-10-30", "F", "Marron", 2, true, true)]),
 ];
 
+/// Compte « Saisie » pour faire essayer le bureau. Seulement dans une base de démonstration.
+pub async fn compte_bureau(db: &PgPool) -> anyhow::Result<()> {
+    let demo: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM utilisateur WHERE email = $1)").bind(EMAIL).fetch_one(db).await?;
+    anyhow::ensure!(demo, "ce compte ne se crée que dans une base de démonstration");
+    let mdp = hacher(MOT_DE_PASSE.into()).await?;
+    sqlx::query("INSERT INTO utilisateur (nom, email, mot_de_passe, role) VALUES ('Bureau Essai',$1,$2,'saisie') ON CONFLICT (email) DO NOTHING").bind(EMAIL_BUREAU).bind(mdp).execute(db).await?;
+    Ok(())
+}
 pub async fn remplir(db: &PgPool) -> anyhow::Result<()> {
     remplir_avec(db, None).await
 }

@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.9, à essayer avec des données fictives.**
+> **Version 0.9.1, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 
@@ -51,6 +51,10 @@ Les informations de santé sont réservées aux administrateurs et aux comptes �
 ## Sauvegarder et restaurer
 
 Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont gardées. Elles sont sur la même machine et ne sont pas chiffrées : il en faut une ailleurs.
+
+### Faire essayer à distance
+
+`Partager.cmd` (Windows) donne un lien temporaire vers l'essai de votre ordinateur, par un tunnel gratuit de Cloudflare. Seules les adresses e-mail indiquées peuvent entrer, avec un code reçu par e-mail. Le lien change à chaque fois et s'arrête avec Entrée. À réserver aux données fictives.
 
 ### Présentation des factures
 

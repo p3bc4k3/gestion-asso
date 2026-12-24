@@ -54,5 +54,13 @@ services:
     depends_on:
       base: { condition: service_healthy }
 
+  # Lien temporaire pour faire essayer à distance. Ne démarre que par Partager.cmd.
+  partage:
+    image: cloudflare/cloudflared:latest
+    profiles: [partage]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [app]
+
 volumes:
   donnees:
