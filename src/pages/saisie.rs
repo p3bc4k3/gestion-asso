@@ -19,29 +19,30 @@ use crate::{Etat, journal};
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Saisie {
-    famille: String,
-    version: String,
-    nom: String,
-    prenom: String,
-    naissance: String,
-    sexe: String,
-    grade: String,
-    lieu: String,
-    tel: String,
-    responsable: String,
-    tel1: String,
-    tel2: String,
-    email: String,
-    adresse: String,
-    code_postal: String,
-    ville: String,
-    pass_code: String,
-    federation: String,
-    licence_offerte: Option<String>,
+    pub famille: String,
+    pub version: String,
+    pub nom: String,
+    pub prenom: String,
+    pub naissance: String,
+    pub sexe: String,
+    pub grade: String,
+    pub lieu: String,
+    pub tel: String,
+    pub responsable: String,
+    pub tel1: String,
+    pub tel2: String,
+    pub email: String,
+    pub email2: String,
+    pub adresse: String,
+    pub code_postal: String,
+    pub ville: String,
+    pub pass_code: String,
+    pub federation: String,
+    pub licence_offerte: Option<String>,
     /// Personne déjà connue (réinscription), pour le calcul de la fratrie.
-    personne: String,
-    reglement: Option<String>,
-    droit_image: Option<String>,
+    pub personne: String,
+    pub reglement: Option<String>,
+    pub droit_image: Option<String>,
 }
 impl From<&Adherent> for Saisie {
     fn from(a: &Adherent) -> Self {
@@ -60,6 +61,7 @@ impl From<&Adherent> for Saisie {
             tel1: a.tel1.clone(),
             tel2: a.tel2.clone(),
             email: a.email.clone(),
+            email2: a.email2.clone(),
             adresse: a.adresse.clone(),
             code_postal: a.code_postal.clone(),
             ville: a.ville.clone(),
@@ -73,16 +75,16 @@ impl From<&Adherent> for Saisie {
     }
 }
 
-struct Valide {
+pub struct Valide {
     s: Saisie,
     naissance: NaiveDate,
     lieu: i64,
 }
 #[allow(clippy::result_large_err)]
-fn valider(mut s: Saisie, c: &Contexte) -> Result<Valide, (Saisie, String)> {
+pub fn valider(mut s: Saisie, c: &Contexte) -> Result<Valide, (Saisie, String)> {
     for (v, max) in [
         (&mut s.nom, 80), (&mut s.prenom, 80), (&mut s.tel, 30), (&mut s.responsable, 120), (&mut s.tel1, 30), (&mut s.tel2, 30),
-        (&mut s.adresse, 200), (&mut s.code_postal, 12), (&mut s.ville, 80), (&mut s.pass_code, 40), (&mut s.email, 200),
+        (&mut s.adresse, 200), (&mut s.code_postal, 12), (&mut s.ville, 80), (&mut s.pass_code, 40), (&mut s.email, 200), (&mut s.email2, 200),
     ] {
         *v = v.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|x| !x.is_control()).take(max).collect();
     }
@@ -97,6 +99,10 @@ fn valider(mut s: Saisie, c: &Contexte) -> Result<Valide, (Saisie, String)> {
     let Some(lieu) = s.lieu.parse::<i64>().ok().filter(|l| c.lieux.iter().any(|x| x.0 == *l)) else { return erreur(&s, "Choisissez un lieu.") };
     let Some(email) = email_valable(&s.email) else { return erreur(&s, "L'adresse e-mail n'est pas valable.") };
     s.email = email;
+    if !s.email2.is_empty() {
+        let Some(email) = email_valable(&s.email2) else { return erreur(&s, "Le second e-mail n'est pas valable.") };
+        s.email2 = email;
+    }
     if !["", "F", "M"].contains(&s.sexe.as_str()) {
         s.sexe.clear();
     }
@@ -136,7 +142,7 @@ fn champs(s: &Saisie, c: &Contexte, inscription: bool) -> Markup {
         h2 { "Responsable" }
         div.g { (champ("responsable", "Nom", &s.responsable, "text", false)) (champ("tel1", "Téléphone 1", &s.tel1, "tel", false)) (champ("tel2", "Téléphone 2", &s.tel2, "tel", false)) }
         h2 { "Coordonnées de la famille" }
-        div.g { (champ("email", "E-mail", &s.email, "email", true)) (champ("adresse", "Adresse", &s.adresse, "text", false)) (champ("code_postal", "Code postal", &s.code_postal, "text", false)) (champ("ville", "Ville", &s.ville, "text", false)) }
+        div.g { (champ("email", "E-mail", &s.email, "email", true)) (champ("email2", "Autre e-mail", &s.email2, "email", false)) (champ("adresse", "Adresse", &s.adresse, "text", false)) (champ("code_postal", "Code postal", &s.code_postal, "text", false)) (champ("ville", "Ville", &s.ville, "text", false)) }
         h2 { "Licence" }
         div.g { (choix("federation", "Licence", &s.federation, &licences)) (coche("licence_offerte", "Licence offerte", s.licence_offerte.is_some(), false)) }
         h2 { (if inscription { "À confirmer pour " } else { "Inscription " }) (c.saison) }
@@ -149,7 +155,7 @@ fn champs(s: &Saisie, c: &Contexte, inscription: bool) -> Markup {
 }
 
 /// Erreurs attendues pendant l'enregistrement, à distinguer d'une panne.
-enum Echec {
+pub enum Echec {
     Refus(String),
     Panne(Erreur),
 }
@@ -228,8 +234,8 @@ async fn inscrire(c: &mut PgConnection, cx: &Contexte, famille: i64, personne: i
     Ok((id, du))
 }
 async fn maj_famille(c: &mut PgConnection, id: i64, s: &Saisie) -> Result<(), Echec> {
-    match sqlx::query("UPDATE famille SET responsable=$1, tel1=$2, tel2=$3, email=$4, adresse=$5, code_postal=$6, ville=$7 WHERE id=$8")
-        .bind(&s.responsable).bind(&s.tel1).bind(&s.tel2).bind(&s.email).bind(&s.adresse).bind(&s.code_postal).bind(&s.ville).bind(id)
+    match sqlx::query("UPDATE famille SET responsable=$1, tel1=$2, tel2=$3, email=$4, adresse=$5, code_postal=$6, ville=$7, email2=$9 WHERE id=$8")
+        .bind(&s.responsable).bind(&s.tel1).bind(&s.tel2).bind(&s.email).bind(&s.adresse).bind(&s.code_postal).bind(&s.ville).bind(id).bind(&s.email2)
         .execute(c).await
     {
         Ok(_) => Ok(()),
@@ -273,10 +279,15 @@ pub async fn creer(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
     }
 }
 async fn creer_dans(st: &Etat, c: &Contexte, auteur: i64, v: &Valide) -> Result<i64, Echec> {
+    let mut tx = st.db.begin().await?;
+    let id = creer_tx(&mut tx, c, auteur, v).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+pub async fn creer_tx(tx: &mut PgConnection, c: &Contexte, auteur: i64, v: &Valide) -> Result<i64, Echec> {
     if v.s.reglement.is_none() {
         return refus("Le règlement intérieur doit être accepté.");
     }
-    let mut tx = st.db.begin().await?;
     // Même nom et même date de naissance, accents et majuscules mis à part.
     let memes: Vec<(String, String)> = sqlx::query_as("SELECT prenom, nom FROM personne WHERE naissance = $1").bind(v.naissance).fetch_all(&mut *tx).await?;
     let nom = format!("{} {}", v.s.prenom, v.s.nom);
@@ -287,12 +298,12 @@ async fn creer_dans(st: &Etat, c: &Contexte, auteur: i64, v: &Valide) -> Result<
         Ok(f) => {
             let f: Option<i64> = sqlx::query_scalar("SELECT id FROM famille WHERE id = $1 FOR UPDATE").bind(f).fetch_optional(&mut *tx).await?;
             let f = f.ok_or(Echec::Panne(Erreur::Introuvable))?;
-            maj_famille(&mut tx, f, &v.s).await?;
+            maj_famille(tx, f, &v.s).await?;
             f
         }
         Err(_) => {
-            let r = sqlx::query_scalar("INSERT INTO famille (responsable, tel1, tel2, email, adresse, code_postal, ville) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id")
-                .bind(&v.s.responsable).bind(&v.s.tel1).bind(&v.s.tel2).bind(&v.s.email).bind(&v.s.adresse).bind(&v.s.code_postal).bind(&v.s.ville)
+            let r = sqlx::query_scalar("INSERT INTO famille (responsable, tel1, tel2, email, adresse, code_postal, ville, email2) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id")
+                .bind(&v.s.responsable).bind(&v.s.tel1).bind(&v.s.tel2).bind(&v.s.email).bind(&v.s.adresse).bind(&v.s.code_postal).bind(&v.s.ville).bind(&v.s.email2)
                 .fetch_one(&mut *tx).await;
             match r {
                 Ok(f) => f,
@@ -304,9 +315,8 @@ async fn creer_dans(st: &Etat, c: &Contexte, auteur: i64, v: &Valide) -> Result<
     let id: i64 = sqlx::query_scalar("INSERT INTO personne (famille_id, nom, prenom, naissance, sexe, grade, tel) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id")
         .bind(famille).bind(&v.s.nom).bind(&v.s.prenom).bind(v.naissance).bind(&v.s.sexe).bind(&v.s.grade).bind(&v.s.tel)
         .fetch_one(&mut *tx).await?;
-    let (_, du) = inscrire(&mut tx, c, famille, id, v).await?;
-    journal::ecrire(&mut tx, Some(auteur), "inscription", "personne", Some(id), json!({"nom": nom, "saison": c.saison, "cotisation": du})).await?;
-    tx.commit().await?;
+    let (_, du) = inscrire(tx, c, famille, id, v).await?;
+    journal::ecrire(tx, Some(auteur), "inscription", "personne", Some(id), json!({"nom": nom, "saison": c.saison, "cotisation": du})).await?;
     Ok(id)
 }
 
@@ -371,7 +381,7 @@ fn differences(avant: &Saisie, apres: &Saisie) -> Value {
         ("grade", avant.grade.clone(), apres.grade.clone()), ("lieu", avant.lieu.clone(), apres.lieu.clone()),
         ("tel", avant.tel.clone(), apres.tel.clone()), ("responsable", avant.responsable.clone(), apres.responsable.clone()),
         ("tel1", avant.tel1.clone(), apres.tel1.clone()), ("tel2", avant.tel2.clone(), apres.tel2.clone()),
-        ("email", avant.email.clone(), apres.email.clone()), ("adresse", avant.adresse.clone(), apres.adresse.clone()),
+        ("email", avant.email.clone(), apres.email.clone()), ("email2", avant.email2.clone(), apres.email2.clone()), ("adresse", avant.adresse.clone(), apres.adresse.clone()),
         ("code_postal", avant.code_postal.clone(), apres.code_postal.clone()), ("ville", avant.ville.clone(), apres.ville.clone()),
         ("pass_code", avant.pass_code.clone(), apres.pass_code.clone()),
         ("licence", avant.federation.clone(), apres.federation.clone()), ("licence_offerte", oui(&avant.licence_offerte), oui(&apres.licence_offerte)),
@@ -457,18 +467,22 @@ pub async fn enregistrer_reinscription(State(st): State<Etat>, Extension(u): Ext
     }
 }
 async fn reinscrire_dans(st: &Etat, c: &Contexte, auteur: i64, id: i64, v: &Valide) -> Result<(), Echec> {
+    let mut tx = st.db.begin().await?;
+    reinscrire_tx(&mut tx, c, auteur, id, v).await?;
+    tx.commit().await?;
+    Ok(())
+}
+pub async fn reinscrire_tx(tx: &mut PgConnection, c: &Contexte, auteur: i64, id: i64, v: &Valide) -> Result<(), Echec> {
     if v.s.reglement.is_none() {
         return refus("Le règlement intérieur doit être accepté.");
     }
-    let mut tx = st.db.begin().await?;
-    let a = verrouiller(&mut tx, c, id, &v.s.version).await?;
+    let a = verrouiller(tx, c, id, &v.s.version).await?;
     if a.adhesion_id.is_some() {
         return refus("Cette personne est déjà inscrite pour la saison en cours.");
     }
-    maj_personne(&mut tx, &a, v).await?;
-    let (_, du) = inscrire(&mut tx, c, a.famille_id, id, v).await?;
-    journal::ecrire(&mut tx, Some(auteur), "reinscription", "personne", Some(id), json!({"saison": c.saison, "cotisation": du})).await?;
-    tx.commit().await?;
+    maj_personne(tx, &a, v).await?;
+    let (_, du) = inscrire(tx, c, a.famille_id, id, v).await?;
+    journal::ecrire(tx, Some(auteur), "reinscription", "personne", Some(id), json!({"saison": c.saison, "cotisation": du})).await?;
     Ok(())
 }
 

@@ -113,6 +113,9 @@ fn message(code: &str) -> Option<&'static str> {
         "depot" => "Dépôt enregistré",
         "encaisse" => "Chèques encaissés",
         "creneau" => "Planning enregistré",
+        "acceptee" => "Inscription enregistrée",
+        "refusee" => "Demande refusée et effacée",
+        "formulaire" => "Formulaire enregistré",
         "saison" => "Nouvelle saison ouverte",
         _ => return None,
     })

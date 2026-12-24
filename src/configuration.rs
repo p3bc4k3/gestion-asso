@@ -9,6 +9,7 @@ use sqlx::types::Json;
 
 use crate::journal;
 use crate::pages::factures::Presentation;
+use crate::pages::inscriptions::Options;
 use crate::pages::reglages::creer_suivante;
 
 #[derive(Deserialize)]
@@ -26,6 +27,11 @@ pub struct Configuration {
     lieux: Vec<String>,
     /// Nom, âge minimum, âge maximum : même principe.
     categories: Vec<(String, i32, i32)>,
+    /// Vide : la liste existante reste.
+    #[serde(default)]
+    grades: Vec<String>,
+    #[serde(default)]
+    inscription: Option<Options>,
     /// Une ou plusieurs saisons, d'après leur première année.
     tarifs: BTreeMap<i32, Tarifs>,
 }
@@ -82,6 +88,12 @@ pub async fn appliquer(c: &mut sqlx::PgConnection, k: &Configuration, empreinte:
     let p = Presentation { nom: f.couleur_nom.clone(), titre: f.couleur_titre.clone(), accent: f.couleur_accent.clone(), cotisation: f.cotisation.clone(), logo: image(c, &f.logo).await?, tampon: image(c, &f.tampon).await? };
     sqlx::query("UPDATE reglages SET nom=$1, adresse=$2, identifiant=$3, telephone=$4, contact=$5, mentions=$6, presentation=$7, facture_annee=$8, facture_rang=$9, configuration=$10")
         .bind(&k.nom).bind(&k.adresse).bind(&k.identifiant).bind(&k.telephone).bind(&k.contact).bind(&k.mentions).bind(Json(&p)).bind(f.annee).bind(f.dernier_numero).bind(empreinte).execute(&mut *c).await?;
+    if !k.grades.is_empty() {
+        sqlx::query("UPDATE reglages SET grades = $1").bind(&k.grades).execute(&mut *c).await?;
+    }
+    if let Some(o) = &k.inscription {
+        sqlx::query("UPDATE reglages SET inscription = $1").bind(Json(o)).execute(&mut *c).await?;
+    }
     let lieux: Vec<i64> = sqlx::query_scalar("SELECT id FROM lieu ORDER BY id").fetch_all(&mut *c).await?;
     for (i, nom) in k.lieux.iter().enumerate() {
         match lieux.get(i) {

@@ -423,6 +423,8 @@ fn libelle(action: &str, objet: &str) -> String {
         "connexion" => return "Connexion".into(),
         "installation" => return "Installation du logiciel".into(),
         "inscription" => return "Inscription".into(),
+        "acceptee" => return "Demande d'inscription acceptée".into(),
+        "refusee" => return "Demande d'inscription refusée".into(),
         "reinscription" => return "Réinscription".into(),
         "mot_de_passe" => return "Mot de passe choisi".into(),
         "invitation" => return "Lien personnel créé".into(),

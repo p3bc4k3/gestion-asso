@@ -3,7 +3,7 @@
 Adhérents, familles, tarifs, paiements, chèques, cautions, factures, rappels, licences, certificats, présences et réinscriptions, depuis un téléphone ou un ordinateur.
 Une installation par association : chacune garde ses données chez elle.
 
-> **Version 0.9.1, à essayer avec des données fictives.**
+> **Version 0.10, à essayer avec des données fictives.**
 
 ## Essayer avec des données fictives
 
@@ -51,6 +51,10 @@ Les informations de santé sont réservées aux administrateurs et aux comptes �
 ## Sauvegarder et restaurer
 
 Une copie est faite chaque jour dans `sauvegardes/`, et les 30 dernières sont gardées. Elles sont sur la même machine et ne sont pas chiffrées : il en faut une ailleurs.
+
+### Inscription en ligne
+
+*Plus > Inscriptions en ligne* : ouvrir le formulaire, copier son lien ou afficher son QR code. Les familles remplissent la page `/inscription`, sans compte. Le bureau vérifie chaque demande avant qu'elle entre dans les adhérents ; les fiches déjà connues sont proposées. Une fois traitée, la demande est vidée de ses informations.
 
 ### Faire essayer à distance
 

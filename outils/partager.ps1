@@ -54,6 +54,8 @@ Trois choses à essayer :
 - enregistrer un paiement en 3 chèques pour la famille Petit ;
 - créer la facture de Lina Roux.
 
+Tu peux aussi jouer une famille qui s'inscrit, avec un nom inventé : $lien/inscription
+
 Dis-moi où tu as hésité, même un peu. Le lien ne marche qu'aujourd'hui.
 "@
     Write-Host "`nMessage à envoyer à vos testeurs :`n" -ForegroundColor Green

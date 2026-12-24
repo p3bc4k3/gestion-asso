@@ -137,3 +137,5 @@ document.addEventListener('click', e => {
   const n = e.target.dataset?.retirer;
   if (n) { document.querySelector(`[data-image=${n}]`).value = ''; poser(n, 'retirer', ''); }
 });
+// Formulaire d'inscription : retirer une personne ajoutée.
+document.addEventListener('click', e => { if (e.target.closest?.('[data-retirer-membre]')) { e.target.closest('.membre').remove(); document.getElementById('fi')?.dispatchEvent(new Event('change', { bubbles: true })); } });

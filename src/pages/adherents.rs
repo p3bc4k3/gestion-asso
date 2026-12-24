@@ -119,6 +119,7 @@ pub struct Adherent {
     pub tel1: String,
     pub tel2: String,
     pub email: String,
+    pub email2: String,
     pub adresse: String,
     pub code_postal: String,
     pub ville: String,
@@ -141,7 +142,7 @@ pub struct Adherent {
     pub paye: i64,
 }
 pub const ADHERENT: &str = "SELECT p.id, p.famille_id, p.nom, p.prenom, p.naissance, p.sexe, p.grade, p.tel, p.version,
-  f.responsable, f.tel1, f.tel2, f.email, f.adresse, f.code_postal, f.ville,
+  f.responsable, f.tel1, f.tel2, f.email, f.email2, f.adresse, f.code_postal, f.ville,
   a.id AS adhesion_id, a.lieu_id, l.nom AS lieu, a.fratrie, a.reglement, a.droit_image, a.pass_code, a.doc_type, a.doc_le, a.federation, a.licence_offerte, a.licence, a.licence_numero, a.licence_le,
   coalesce((SELECT sum(centimes) FROM adhesion_ligne x WHERE x.adhesion_id = a.id), 0)::bigint AS du,
   coalesce((SELECT sum(x.centimes) FROM affectation x JOIN reglement r ON r.id = x.reglement_id WHERE x.adhesion_id = a.id AND r.etat NOT IN ('annule','rejete')), 0)::bigint AS paye
@@ -447,6 +448,7 @@ pub async fn fiche(State(st): State<Etat>, Extension(u): Extension<Utilisateur>,
                 div.g {
                     @if !a.tel.is_empty() || ans >= 18 { (info("Téléphone", tel(&a.tel))) }
                     (info("E-mail", html! { (a.email) }))
+                    @if !a.email2.is_empty() { (info("Autre e-mail", html! { (a.email2) })) }
                     (info("Adresse", html! { @if !a.adresse.is_empty() || !a.ville.is_empty() { (a.adresse) br; (a.code_postal) " " (a.ville) } }))
                 }
                 h2 { "Pratique" }

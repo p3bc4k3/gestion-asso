@@ -987,3 +987,83 @@ async fn compte_bureau_seulement_en_demonstration(_: PgPoolOptions, o: PgConnect
     demo::compte_bureau(&db).await.unwrap();
     assert_eq!(nombre(&db, "SELECT count(*) FROM utilisateur WHERE role = 'saisie' AND NOT sante").await, 1);
 }
+
+#[sqlx::test]
+async fn inscription_en_ligne(_: PgPoolOptions, o: PgConnectOptions) {
+    let n = pret(o).await;
+    let famille = Nav { cookie: String::new(), ..n.clone() };
+    let base = |envoi: &'static str| vec![
+        ("envoi", envoi), ("responsable_prenom", "Marie"), ("responsable_nom", "Dupont"), ("tel1", "06 39 98 10 99"), ("email", "dupont@exemple.fr"), ("email2", "papa@exemple.fr"), ("adresse", "1 rue Neuve"), ("code_postal", "99100"), ("ville", "Villefictive"), ("lieu", "1"), ("droit_image", "non"), ("reglement", "1"),
+    ];
+    let m = |prenom: &'static str, nom: &'static str, ne: &'static str, sante: &'static str| vec![("prenom", prenom), ("nom", nom), ("naissance", ne), ("sexe", "F"), ("grade", "Blanche"), ("sante", sante), ("pass_code", "")];
+    let e1: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+    let e2: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+    let e3: &'static str = Box::leak("c".repeat(64).into_boxed_str());
+    let demandes = async || nombre(&n.db, "SELECT count(*) FROM demande").await;
+    // Fermé au départ : rien ne s'affiche ni ne s'enregistre.
+    assert!(famille.get("/inscription").await.corps.contains("ne sont pas ouvertes"));
+    assert_eq!(famille.post("/inscription", &[base(e1), m("Zoé", "Neuve", "2016-02-03", "")].concat()).await.code, StatusCode::NOT_FOUND);
+    assert_eq!(n.post("/reglages/inscription", &[("ouverte", "1"), ("reglement", "http://pas-sur"), ("fin", "")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    n.post("/reglages/inscription", &[("ouverte", "1"), ("reglement", "https://exemple.fr/ri.pdf"), ("fin", "Certificat : https://exemple.fr/depot <b>")]).await;
+    let vu = famille.get("/inscription").await.corps;
+    assert!(vu.contains("https://exemple.fr/ri.pdf") && !vu.contains("Estimation") && !vu.contains("Accueil"));
+    assert_eq!(famille.post("/inscription/tarif", &m("Zoé", "Neuve", "2016-02-03", "")).await.code, StatusCode::NOT_FOUND, "tarif caché par défaut");
+    // Erreurs : rien n'est gardé, la saisie revient.
+    for (champ, v, attendu) in [("tel1", "", "Il manque"), ("email", "pas-un-mail", "e-mail"), ("naissance", "2090-01-01", "naissance"), ("lieu", "999", "lieu"), ("grade", "Rose", "grade"), ("droit_image", "", "image"), ("envoi", "x", "Rechargez")] {
+        let r = famille.post("/inscription", &avec(&[base(e1), m("Zoé", "Neuve", "2016-02-03", "")].concat(), champ, v)).await;
+        assert!(r.code == StatusCode::UNPROCESSABLE_ENTITY && r.corps.contains(attendu) && r.corps.contains("Zoé"), "{champ} : {}", r.corps);
+    }
+    let sans: Vec<_> = [base(e1), m("Zoé", "Neuve", "2016-02-03", "")].concat().into_iter().filter(|x| x.0 != "reglement").collect();
+    assert_eq!(famille.post("/inscription", &sans).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(famille.post("/inscription", &[base(e1), m("Zoé", "Neuve", "2016-02-03", ""), vec![("site", "spam")]].concat()).await.corps.contains("envoyée"));
+    assert_eq!(demandes().await, 0);
+    // Une nouvelle et une ancienne de la même famille, envoyées deux fois.
+    let personnes = nombre(&n.db, "SELECT count(*) FROM personne").await;
+    let l = [base(e1), m("Zoé", "Dupont", "2016-02-03", "Asthme <i>"), m("LEA", "dupont", "2015-03-12", "")].concat();
+    for _ in 0..2 {
+        let r = famille.post("/inscription", &l).await;
+        assert!(r.code == StatusCode::OK && r.corps.contains("href=\"https://exemple.fr/depot\"") && r.corps.contains("&lt;b&gt;") && !r.corps.contains("déjà"), "{}", r.corps);
+    }
+    assert_eq!((demandes().await, nombre(&n.db, "SELECT count(*) FROM personne").await), (1, personnes), "rien n'entre sans validation");
+    let d = nombre(&n.db, "SELECT id FROM demande").await;
+    let url = format!("/demandes/{d}");
+    assert!(n.get("/").await.corps.contains("Inscriptions à valider"));
+    let vu = n.get(&url).await.corps;
+    assert!(vu.contains("Asthme &lt;i&gt;") && vu.contains("Déjà inscrit cette saison") && vu.contains("Coordonnées qui seront remplacées"));
+    // Sans le droit santé : la présence est signalée, pas le contenu. Le professeur n'y accède pas.
+    let saisie = n.comme(compte(&n.db, Role::Saisie, false).await).await;
+    let vu = saisie.get(&url).await.corps;
+    assert!(vu.contains("lecture réservée") && !vu.contains("Asthme"));
+    assert_eq!(n.comme(compte(&n.db, Role::Professeur, false).await).await.get("/demandes").await.code, StatusCode::FORBIDDEN);
+    // Léa est déjà inscrite : tout ou rien, la nouvelle n'est pas créée seule.
+    let fam: String = sqlx::query_scalar("SELECT famille_id::text FROM personne WHERE prenom = 'Léa'").fetch_one(&n.db).await.unwrap();
+    let lea = personne(&n.db, "Léa").await.to_string();
+    let r = saisie.post(&format!("{url}/accepter"), &[("choix", "nouveau"), ("choix", lea.as_str()), ("famille", fam.as_str())]).await;
+    assert!(r.code == StatusCode::UNPROCESSABLE_ENTITY && r.corps.contains("déjà inscrite"));
+    let tom = personne(&n.db, "Tom").await.to_string();
+    assert!(saisie.post(&format!("{url}/accepter"), &[("choix", tom.as_str()), ("choix", "non"), ("famille", fam.as_str())]).await.corps.contains("autre famille"));
+    assert_eq!(saisie.post(&format!("{url}/accepter"), &[("choix", "non"), ("choix", "non"), ("famille", "")]).await.code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM personne").await, personnes);
+    assert_eq!(saisie.post(&format!("{url}/accepter"), &[("choix", "nouveau"), ("choix", "non"), ("famille", fam.as_str())]).await.vers, "/demandes?m=acceptee");
+    // Même famille, remise fratrie, santé rangée à sa place, demande vidée.
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM personne WHERE famille_id = (SELECT famille_id FROM personne WHERE prenom = 'Zoé')").await, 3);
+    assert_eq!(du(&n.db, "Zoé").await, 21500 - 1500 + 4000);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM sante s JOIN personne p ON p.id = s.personne_id WHERE p.prenom = 'Zoé' AND s.texte LIKE 'Asthme%'").await, 1);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM famille WHERE tel1 = '06 39 98 10 99' AND email2 = 'papa@exemple.fr'").await, 1);
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM demande WHERE contenu = '{}' AND etat = 'acceptee'").await, 1);
+    assert_eq!(saisie.post(&format!("{url}/accepter"), &[("choix", "nouveau"), ("choix", "non")]).await.code, StatusCode::NOT_FOUND, "une seule fois");
+    // Une ancienne adhérente retrouve sa fiche.
+    let l = avec(&avec(&[base(e2), m("Jade", "Fournier", "2014-06-11", "")].concat(), "email", "nouveau@exemple.fr"), "responsable_nom", "Fournier");
+    assert_eq!(famille.post("/inscription", &l).await.code, StatusCode::OK);
+    let d2 = nombre(&n.db, "SELECT max(id) FROM demande").await;
+    assert!(n.get(&format!("/demandes/{d2}")).await.corps.contains("Déjà connu"));
+    let jade = personne(&n.db, "Jade").await.to_string();
+    assert_eq!(n.post(&format!("/demandes/{d2}/accepter"), &[("choix", jade.as_str()), ("famille", "")]).await.vers, "/demandes?m=acceptee");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM adhesion WHERE personne_id = (SELECT id FROM personne WHERE prenom = 'Jade')").await, 2);
+    // Refus : informations effacées, adhérents intacts.
+    famille.post("/inscription", &avec(&[base(e3), m("Spam", "Spam", "2014-06-11", "")].concat(), "email", "spam@exemple.fr")).await;
+    let d3 = nombre(&n.db, "SELECT max(id) FROM demande").await;
+    assert_eq!(n.post(&format!("/demandes/{d3}/refuser"), &[]).await.vers, "/demandes?m=refusee");
+    assert_eq!(nombre(&n.db, "SELECT count(*) FROM demande WHERE contenu::text LIKE '%Spam%'").await, 0);
+    assert!(n.get("/journal").await.corps.contains("Demande d'inscription refusée") || n.get("/journal").await.corps.contains("Demande d&#39;inscription refusée"));
+}
